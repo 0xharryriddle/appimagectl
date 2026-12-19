@@ -110,6 +110,27 @@ def test_stale_launcher_target_fails_verification(sandbox, fake_appimage):
     )
 
 
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_uninstall_refuses_manifest_binary_disagreeing_with_launcher(
+    sandbox, fake_appimage, dry_run
+):
+    core, manifests = sandbox["core"], sandbox["manifest"]
+    installed = core.op_install(fake_appimage)
+    manifest = manifests.Manifest.load(installed["app_id"])
+    manifest.appimage_path = str(fake_appimage)
+    manifest_file = manifest.save()
+    original_binary = Path(installed["binary"])
+    launcher = Path(installed["desktop_file"])
+    paths = (manifest_file, original_binary, launcher, fake_appimage)
+    before = [p.read_bytes() for p in paths]
+
+    with pytest.raises(core.OperationError, match="launcher disagrees"):
+        core.op_uninstall(installed["app_id"], dry_run=dry_run)
+
+    assert [p.read_bytes() for p in paths] == before
+    assert not sandbox["paths"].TRASH_DIR.exists()
+
+
 def test_clean_only_moves_directory_candidates(sandbox, fake_appimage):
     from appimagectl import maintenance
 

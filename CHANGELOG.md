@@ -23,8 +23,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Repository updates select a matching AppImage, reject downgrades and check
   release size/SHA-256 before publishing the replacement. Launcher Exec and
   recorded provenance now agree after update.
-- Refuse foreign launchers even with `install --force`. Preserve previously
-  retained trash entries and refuse unrelated files at a destination.
+- Require matching app identity independently of the GitHub repository;
+  validate asset URLs and redirects, and never infer versions from filenames.
+- Reconcile binaries under symlinked stores without sending the active file to
+  trash, and refresh an adopted launcher's `TryExec` when it names the old file.
+- Refuse foreign launchers even with `install --force`. Refuse uninstall when
+  the existing launcher and manifest disagree on the binary. Preserve existing
+  trash entries and reject unrelated files at a destination.
 - Stage install/replacement writes and roll back on ordinary failures. Keep
   application data separate and preview cleanup and trash operations.
 - Run `verify.sh` with an isolated store and real SquashFS metadata, instead

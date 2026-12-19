@@ -61,8 +61,10 @@ GitHub sources are intentionally limited: AppImage `.upd_info` using
 `gh-releases-zsync` (the `.AppImage` asset is fetched, not `.zsync`), and
 Electron `resources/app-update.yml` with `provider: github`. `latest` means
 GitHub's latest stable release; an explicit publisher tag or `latest-pre`
-may opt into different release selection. Unknown versions, multiple matching
-assets, missing hashes and private feeds are not auto-resolved. AppImageCtl
+may opt into different release selection. Version comparison uses the release
+tag and the recorded installed version, not numbers embedded in filenames.
+If either version cannot be compared, select a trusted file explicitly. The
+same applies to ambiguous assets, missing hashes and private feeds. AppImageCtl
 can recover legacy manifests with empty or unreadable update fields when the
 original binary still matches the recorded SHA-256; otherwise supply a file.
 
@@ -89,5 +91,7 @@ original binary still matches the recorded SHA-256; otherwise supply a file.
 (default `~/.local/share`), the manager keeps `applications/`, `icons/hicolor/`,
 `appimagectl/apps/` and `appimagectl/trash/`. Data cleanup looks at the user's
 XDG configuration, cache, data and state directories and dot-directories in
-HOME. Manage integrations as your regular user; do not run the manager with
-`sudo`.
+HOME. Rename an incoming file or change the configured store if its intended
+executable path contains `%`: GIO can omit such launchers even when the file
+passes desktop-entry validation. Manage integrations as your regular user;
+do not run the manager with `sudo`.

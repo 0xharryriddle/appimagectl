@@ -75,9 +75,8 @@ def read_desktop_key(desktop_file: Path, key: str) -> str | None:
     return values[0] if len(values) == 1 else None
 
 
-def _unescape_exec(value: str) -> str:
+def _unescape_desktop_string(value: str) -> str:
     escapes = {"s": " ", "n": "\n", "t": "\t", "r": "\r", "\\": "\\"}
-    # Old launchers may contain a plain quoting escape; leave it for shlex.
     return re.sub(r"\\([sntr\\])", lambda m: escapes[m[1]], value)
 
 
@@ -85,7 +84,7 @@ def _exec_tokens(raw: str) -> list[str]:
     # In POSIX double quotes, shlex keeps backslashes before $ and `, while
     # the desktop Exec grammar removes them. Record those escapes before
     # tokenization so literal backslashes are not decoded twice.
-    value = _unescape_exec(raw)
+    value = _unescape_desktop_string(raw)
     markers = ("\x00$", "\x00`")
     if "\x00" in value:
         raise ValueError("NUL in launcher Exec=")
@@ -172,18 +171,31 @@ def with_provenance(text: str, app_id: str, sha: str) -> str:
     return "".join(lines[:start] + main + lines[end:])
 
 
+def _tryexec_matches(value: str, previous: Path) -> bool:
+    try:
+        path = Path(_unescape_desktop_string(value.strip()))
+        if not path.is_absolute():
+            found = shutil.which(str(path))
+            if found is None:
+                return False
+            path = Path(found)
+        return path.resolve() == previous
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def update_managed_desktop(
     text: str,
     app_id: str,
     binary: Path,
     sha: str,
     version: str | None = None,
+    *,
+    previous_binary: Path,
 ) -> str:
-    """Point a managed launcher at a replaced binary, keeping custom fields.
+    """Refresh Exec, a matching TryExec, and provenance in the main group.
 
-    Exec keeps its existing arguments (including field codes), while the
-    executable token and provenance keys are refreshed. Action groups and any
-    user customisations are preserved verbatim.
+    Preserve Exec arguments, unrelated fields and all action groups.
     """
     validate_app_id(app_id)
     lines = text.splitlines(keepends=True)
@@ -212,8 +224,14 @@ def update_managed_desktop(
                 newline = ""
             main.append(f"Exec={quote_exec_arg(str(binary))}{tail}{newline}")
             continue
-        if line.split("=", 1)[0].strip() in keys:
+        key, _, value = line.partition("=")
+        if key.strip() in keys:
             continue
+        if key.strip() == "TryExec" and _tryexec_matches(value, previous_binary):
+            # TryExec is a desktop string, not an Exec command line.
+            path = _single_line(str(binary), "TryExec").replace("\\", "\\\\")
+            newline = "\r\n" if line.endswith("\r\n") else "\n"
+            line = f"TryExec={path}{newline}"
         main.append(line)
 
     newline = "\r\n" if "\r\n" in text else "\n"

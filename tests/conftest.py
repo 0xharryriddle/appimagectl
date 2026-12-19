@@ -1,9 +1,8 @@
 """Shared fixtures.
 
-The important one is `fake_appimage`: a real ELF file with AppImage magic whose
-payload we can control. Tests that only need magic/metadata parsing use it
-directly; tests that need extraction are marked and skipped unless a real
-AppImage is available, because only the genuine runtime can self-extract.
+`fake_appimage` is an ELF header with AppImage magic for fast filesystem tests.
+`build_appimage` adds a real SquashFS payload for metadata and update tests;
+neither fixture needs to execute the incoming file.
 """
 
 from __future__ import annotations
@@ -87,6 +86,22 @@ def fake_appimage(tmp_path):
     p.write_bytes(_minimal_elf_with_magic(2) + b"\x00" * 4096)
     p.chmod(0o755)
     return p
+
+
+@pytest.fixture
+def build_appimage(tmp_path):
+    """Build a small AppImage with real desktop and Electron metadata."""
+    import shutil
+
+    from scripts.make_demo_env import make_image
+
+    if not all(shutil.which(tool) for tool in ("mksquashfs", "unsquashfs")):
+        pytest.skip("squashfs-tools not installed")
+
+    def build(name, version):
+        return make_image(tmp_path, name, version, b"\x36\x70\x89", symlink=False)
+
+    return build
 
 
 @pytest.fixture

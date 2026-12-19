@@ -2,9 +2,18 @@
   "version": "0.3.0",
   "scope": "local verification snapshot for 0.3.0",
   "verification": {
-    "pytest_passed": 127,
+    "pytest_passed": 166,
     "local_python": ["3.11.14", "3.14.4"],
     "isolated_cli_lifecycle": "passed",
+    "github_update_canary": {
+      "app": "LearnHarness",
+      "from_version": "0.7.0",
+      "to_version": "0.9.2",
+      "isolated_xdg": true,
+      "release_digest_matches": true,
+      "previous_binary_retained": true,
+      "integrity_checks_passed": 5
+    },
     "gtk_install_and_update_interactions": "passed",
     "public_screenshot_capture": {
       "count": 4,
@@ -12,7 +21,7 @@
       "ocr_personal_path_check": "passed",
       "independent_visual_review": "not performed"
     },
-    "github_workflow": "see Verify and build on GitHub for the tagged run"
+    "github_workflow": "tracked separately by the Verify and build run for the release tag"
   },
   "remaining_work": [
     {"id": "durable-recovery", "status": "planned"},

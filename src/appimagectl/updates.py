@@ -12,11 +12,9 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
 from pathlib import Path
 
 from . import __version__
-from .appimage import github_identity, read_update_source, sha256_file
 from .core import (
     OperationError,
     _check_binary_owner,
@@ -25,17 +23,18 @@ from .core import (
     _owned_binary,
     _owned_paths,
     _regular,
+    _replacement_trash,
     _require,
+    _store_target,
     human_size,
     mutation,
 )
 from .manifest import Manifest
-from .paths import STORE_DIR, TRASH_DIR, unique_destination
+from .update_source import GitHubUpdateSource, source_from_manifest
 
 _MAX_API_RESPONSE = 4 * 1024 * 1024
 _MAX_DOWNLOAD = 2 * 1024**3
 _VERSION = re.compile(r"v?(\d{1,9}(?:\.\d{1,9}){1,3})(?:-(?P<pre>[\w.-]+))?(?:\+[^\s]+)?")
-_NAME_VERSION = re.compile(r"(?<![\d.])v?(\d{1,9}(?:\.\d{1,9}){1,3})(?=$|[-_. ])")
 _ARCH_GROUPS = (
     frozenset({"x86_64", "x86-64", "amd64", "x64"}),
     frozenset({"aarch64", "arm64"}),
@@ -49,60 +48,51 @@ _ARCH_PATTERN = re.compile(
 )
 
 
-@dataclass(frozen=True)
-class GitHubUpdateSource:
-    owner: str
-    repo: str
-    tag: str = "latest"
-    pattern: str = "*.AppImage"
-    kind: str = "electron"
+_ASSET_HOSTS = {"release-assets.githubusercontent.com", "objects.githubusercontent.com"}
 
 
-def parse_update_info(raw: str | None) -> GitHubUpdateSource | None:
-    if not raw:
+def _https_host(url: str) -> str | None:
+    if any(ord(c) <= 32 or ord(c) == 127 for c in url):
         return None
-    parts = raw.split("|")
-    if len(parts) != 5 or parts[0] != "gh-releases-zsync":
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
         return None
-    _, owner, repo, tag, pattern = parts
-    if not github_identity(owner, repo) or not re.fullmatch(r"[\w./-]{1,200}", tag):
+    if parsed.scheme != "https" or parsed.fragment:
         return None
-    if pattern.lower().endswith(".zsync"):
-        pattern = pattern[:-6]
-    if not pattern.lower().endswith(".appimage") or any(c in pattern for c in "/\\\r\n\x00"):
-        return None
-    return GitHubUpdateSource(owner, repo, tag, pattern, "zsync")
+    # Compare the entire authority (not just hostname): no credentials or ports.
+    return parsed.netloc.lower()
 
 
-def _source_from_manifest(manifest: Manifest) -> GitHubUpdateSource | None:
-    if source := parse_update_info(manifest.update_information):
-        return source
-    meta = manifest.update_source
-    if meta is None:
-        binary = Path(manifest.appimage_path)
-        try:
-            # Older manifests had neither Electron metadata nor a correct ELF parser.
-            if (
-                not binary.is_symlink()
-                and binary.is_file()
-                and sha256_file(binary) == manifest.sha256
-            ):
-                info = _inspect_appimage(binary, deep=False)
-                if source := parse_update_info(info.update_information):
-                    return source
-                meta = read_update_source(binary)
-        except OSError as exc:
-            raise OperationError(f"could not read update metadata: {exc}") from exc
-    if meta and meta.get("provider") == "github":
-        owner, repo = meta.get("owner"), meta.get("repo")
-        if isinstance(owner, str) and isinstance(repo, str) and github_identity(owner, repo):
-            return GitHubUpdateSource(owner, repo)
-    return None
+def _allowed_response_url(initial: str, candidate: str) -> bool:
+    origin = _https_host(initial)
+    host = _https_host(candidate)
+    if origin not in {"github.com", "api.github.com"}:
+        return False
+    return candidate == initial or (origin == "github.com" and host in _ASSET_HOSTS)
+
+
+class _GitHubRedirect(urllib.request.HTTPRedirectHandler):
+    def __init__(self, initial: str):
+        self.initial = initial
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _allowed_response_url(self.initial, newurl):
+            fp.close()
+            raise OperationError("GitHub redirect leaves the selected update source; refusing")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def _request(url: str, timeout: int):
+    if not _allowed_response_url(url, url):
+        raise OperationError("not an HTTPS GitHub update URL")
     req = urllib.request.Request(url, headers={"User-Agent": f"appimagectl/{__version__}"})
-    return urllib.request.urlopen(req, timeout=timeout)
+    opener = urllib.request.build_opener(_GitHubRedirect(url))
+    response = opener.open(req, timeout=timeout)
+    if not _allowed_response_url(url, response.geturl()):
+        response.close()
+        raise OperationError("GitHub response leaves the selected update source; refusing")
+    return response
 
 
 def _api_json(url: str, timeout: int):
@@ -187,39 +177,47 @@ def _select_asset(source: GitHubUpdateSource, assets: list) -> dict | None:
     return choices[0] if choices else None
 
 
-def _safe_asset_url(asset: dict, source: GitHubUpdateSource) -> str:
+def _safe_asset_url(asset: dict, source: GitHubUpdateSource, tag: str) -> str:
     name, url = asset.get("name"), asset.get("browser_download_url")
-    if not isinstance(name, str) or not isinstance(url, str):
-        raise OperationError("malformed GitHub asset")
-    parsed = urllib.parse.urlparse(url)
-    path = urllib.parse.unquote(parsed.path)
+    if not isinstance(name, str) or not isinstance(url, str) or not isinstance(tag, str):
+        raise OperationError("malformed GitHub asset or release tag")
+    error = "download URL does not name an asset from the selected GitHub repository and tag"
+    if _https_host(url) != "github.com":
+        raise OperationError(error)
+    parsed = urllib.parse.urlsplit(url)
+    try:
+        path = urllib.parse.unquote(parsed.path, errors="strict")
+    except UnicodeError as exc:
+        raise OperationError(error) from exc
     start = f"/{source.owner}/{source.repo}/releases/download/"
     if (
-        parsed.scheme != "https"
-        or parsed.netloc != "github.com"
-        or not path.lower().startswith(start.lower())
-        or path.rsplit("/", 1)[-1] != name
-        or any(c in name for c in "/\\\x00\r\n")
+        not path.lower().startswith(start.lower())
+        or path[len(start) :] != f"{tag}/{name}"
+        or not name.lower().endswith(".appimage")
+        or "/" in name
+        or any(part in {"", ".", ".."} for part in path[1:].split("/"))
+        or any(c in path for c in "\\;%?#")
+        or any(ord(c) < 32 or ord(c) == 127 for c in path)
         or parsed.query
-        or parsed.fragment
     ):
-        raise OperationError(
-            "download URL does not name an asset from the selected GitHub repository"
-        )
+        raise OperationError(error)
     return url
 
 
 def op_check_update(app_id: str, *, timeout: int = 30) -> dict:
-    manifest = _require(app_id)
+    return _check_update(_require(app_id), timeout)
+
+
+def _check_update(manifest: Manifest, timeout: int) -> dict:
     missing = not Path(manifest.appimage_path).is_file()
     base = {
         "ok": True,
         "action": "check-update",
-        "app_id": app_id,
+        "app_id": manifest.app_id,
         "current_version": manifest.version,
         "binary_missing": missing,
     }
-    source = _source_from_manifest(manifest)
+    source = source_from_manifest(manifest)
     if source is None:
         return {
             **base,
@@ -241,15 +239,15 @@ def op_check_update(app_id: str, *, timeout: int = 30) -> dict:
             "found": False,
             "reason": (f"release {tag} has no matching AppImage for {platform.machine()}"),
         }
-    url = _safe_asset_url(asset, source)
+    url = _safe_asset_url(asset, source, tag)
+    # Filenames are not version authority: a numeric fragment can discard a
+    # prerelease qualifier or refer to something other than the app version.
     version = tag.removeprefix("v") if isinstance(tag, str) and _version_key(tag) else None
-    if version is None and (match := _NAME_VERSION.search(asset["name"])):
-        version = match[1]
     current = manifest.version
-    # Adopted and legacy manifests may have no version; the file name is a useful fallback.
-    if current is None and (match := _NAME_VERSION.search(Path(manifest.appimage_path).name)):
-        current = match[1]
     latest, installed = _version_key(version), _version_key(current)
+    # GitHub may mark a release prerelease even when its tag looks stable.
+    if latest is not None and latest[1] and release.get("prerelease"):
+        version, latest = None, None
     comparable = latest is not None and installed is not None
     available = comparable and (latest > installed or (missing and latest == installed))
     digest = asset.get("digest")
@@ -283,13 +281,8 @@ def _download(check: dict, target: Path, timeout: int) -> None:
     count, digest = 0, hashlib.sha256()
     try:
         with _request(check["asset_url"], timeout) as response, target.open("xb") as out:
-            final = urllib.parse.urlparse(response.geturl())
-            if final.scheme != "https" or final.hostname not in {
-                "github.com",
-                "release-assets.githubusercontent.com",
-                "objects.githubusercontent.com",
-            }:
-                raise OperationError("download did not resolve to a GitHub asset host")
+            if not _allowed_response_url(check["asset_url"], response.geturl()):
+                raise OperationError("download did not resolve to the selected GitHub asset")
             while block := response.read(1 << 20):
                 count += len(block)
                 if count > check["asset_size_bytes"]:
@@ -328,14 +321,14 @@ def _apply_download(manifest: Manifest, path: Path, check: dict) -> dict:
 
 
 def _remote_plan(manifest: Manifest, check: dict) -> dict:
-    old = Path(manifest.appimage_path)
-    target = STORE_DIR / check["asset_name"]
+    target = _store_target(check["asset_name"])
     _owned_paths(manifest)
-    _owned_binary(manifest)
+    old, _ = _owned_binary(manifest)
+    _check_binary_owner(old, manifest.app_id)
     _check_binary_owner(target, manifest.app_id)
-    if _regular(target, STORE_DIR) and target != old:
+    if _regular(target, target.parent) and target.resolve() != old.resolve():
         raise OperationError(f"{target} already exists; use an explicit replacement file instead")
-    trash = unique_destination(TRASH_DIR, old.name) if old.is_file() else None
+    trash = _replacement_trash(old, target, manifest.sha256, check["asset_sha256"])
     return {
         "download": check["asset_url"],
         "replace": str(target),
@@ -351,7 +344,7 @@ def op_update(
     app_id: str, *, dry_run: bool = False, timeout: int = 300, approval: dict | None = None
 ) -> dict:
     manifest = _require(app_id)
-    check = op_check_update(app_id)
+    check = _check_update(manifest, timeout=30)
     base = {**check, "action": "update", "downloaded": False}
     if not check.get("available"):
         if approval is not None:

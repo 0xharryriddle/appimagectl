@@ -1,5 +1,8 @@
 """A publisher can replace the file without updating the desktop integration."""
 
+import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -155,6 +158,113 @@ def test_force_refuses_foreign_launcher(sandbox, fake_appimage, dry_run):
         core.op_install(fake_appimage, app_id="example", force=True, dry_run=dry_run)
     assert foreign.read_text() == original
     assert not list(sandbox["store"].iterdir())
+
+
+def _symlink_store(sandbox):
+    store = sandbox["store"]
+    real = sandbox["home"] / "real-applications"
+    store.rename(real)
+    store.symlink_to(real, target_is_directory=True)
+    return real
+
+
+def test_replace_reconciles_external_change_in_symlinked_store(sandbox, fake_appimage):
+    from appimagectl import maintenance
+
+    real = _symlink_store(sandbox)
+    core = sandbox["core"]
+    installed = core.op_install(fake_appimage)
+    aid = installed["app_id"]
+    binary = Path(installed["binary"])
+    assert binary.resolve() == real / fake_appimage.name
+    new_bytes = binary.read_bytes() + b"external update"
+    binary.write_bytes(new_bytes)
+
+    preview = core.op_replace(aid, binary, dry_run=True)
+    assert preview["plan"]["reuse_in_place"] is True
+    assert preview["plan"]["trash_old"] is None
+    result = core.op_replace(aid, binary, expected_plan=preview["plan"])
+    assert result["old_binary_trashed"] is None
+    assert binary.read_bytes() == new_bytes
+    assert maintenance.op_verify(aid)["ok"] is True
+
+
+def test_force_reinstall_in_symlinked_store_with_move_keeps_binary(sandbox, fake_appimage):
+    from appimagectl import maintenance
+
+    _symlink_store(sandbox)
+    core = sandbox["core"]
+    installed = core.op_install(fake_appimage)
+    binary = Path(installed["binary"])
+    aid = installed["app_id"]
+
+    preview = core.op_install(binary, app_id=aid, force=True, keep_source=False, dry_run=True)
+    result = core.op_install(
+        binary, app_id=aid, force=True, keep_source=False, expected_plan=preview["plan"]
+    )
+    assert result["installed"]["sha256_verified"] is True
+    assert result["source_trashed"] is None
+    assert preview["plan"]["trash_source"] is None
+    assert binary.read_bytes() == fake_appimage.read_bytes()
+    assert maintenance.op_verify(aid)["ok"] is True
+
+
+@pytest.mark.parametrize("tryexec_mode", ["previous", "alias", "path_lookup", "custom"])
+def test_replace_refreshes_only_previous_managed_tryexec(
+    sandbox, build_appimage, tryexec_mode, monkeypatch
+):
+    from appimagectl import maintenance
+
+    core, dsk = sandbox["core"], sandbox["desktop"]
+    old_binary = build_appimage("Orbit", "1.0.0")
+    old_binary.chmod(0o755)
+    launcher = dsk.desktop_path_for("orbit")
+    launcher.parent.mkdir(parents=True)
+    alias = old_binary.with_name("orbit-alias")
+    alias.symlink_to(old_binary)
+    monkeypatch.setenv("PATH", str(old_binary.parent), prepend=":")
+    old_tryexec = {
+        "previous": old_binary,
+        "alias": alias,
+        "path_lookup": old_binary.name,
+        "custom": Path("/usr/bin/true"),
+    }
+    action = "[Desktop Action Tools]\nName=Tools\nExec=/usr/bin/true\n"
+    launcher.write_text(
+        f'[Desktop Entry]\nName=Orbit\nExec="{old_binary}" %U\n'
+        f"TryExec={old_tryexec[tryexec_mode]}\nType=Application\nActions=Tools;\n\n{action}"
+    )
+
+    def shell_registration():
+        # Query GIO in a fresh process: it caches XDG directories in each process.
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import json; from appimagectl.desktop import registered_in_shell; "
+                "print(json.dumps(registered_in_shell('orbit')))",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(result.stdout)
+
+    assert core.op_adopt("orbit")["ok"] is True
+    assert maintenance.op_verify("orbit")["ok"] is True
+    registered_before = shell_registration()
+    assert registered_before in (True, None)
+
+    staged = build_appimage("Orbit", "2.0.0")
+    result = core.op_replace("orbit", staged)
+    target = sandbox["store"] / staged.name
+    assert result["binary"] == str(target)
+    expected_tryexec = "/usr/bin/true" if tryexec_mode == "custom" else str(target)
+    assert dsk.read_desktop_key(launcher, "TryExec") == expected_tryexec
+    assert launcher.read_text().endswith(action)
+    assert not old_binary.exists()
+    assert maintenance.op_verify("orbit")["ok"] is True
+    assert shell_registration() == registered_before
 
 
 def test_update_info_matches_real_binutils_layout(fake_appimage, tmp_path):

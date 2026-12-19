@@ -106,6 +106,21 @@ def test_install_dry_run_writes_nothing(sandbox, fake_appimage):
     assert core.op_list()["count"] == 0
 
 
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_install_refuses_executable_path_gio_would_not_register(sandbox, fake_appimage, dry_run):
+    source = fake_appimage.rename(fake_appimage.with_name("FakeApp100%.AppImage"))
+    core, paths = sandbox["core"], sandbox["paths"]
+
+    with pytest.raises(core.OperationError, match="percent"):
+        core.op_install(source, dry_run=dry_run)
+
+    assert source.is_file()
+    assert not list(sandbox["store"].iterdir())
+    assert not paths.APPLICATIONS_DIR.exists()
+    assert not paths.MANIFEST_DIR.exists()
+    assert not paths.TRASH_DIR.exists()
+
+
 def test_install_move_deletes_source(sandbox, fake_appimage):
     core = sandbox["core"]
     res = core.op_install(fake_appimage, keep_source=False)

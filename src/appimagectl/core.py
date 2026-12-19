@@ -32,6 +32,7 @@ from .paths import (
     unique_destination,
     validate_app_id,
 )
+from .update_source import GitHubUpdateSource, source_from_manifest, source_from_metadata
 
 
 class OperationError(Exception):
@@ -98,8 +99,8 @@ def _owned_paths(manifest: Manifest) -> list[Path]:
                 f"{desktop} lost its managed marker; refusing. "
                 f"Use 'appimagectl adopt {manifest.app_id} --dry-run' to check recovery."
             )
-        if dsk.read_desktop_key(desktop, dsk.APP_ID_KEY) != manifest.app_id:
-            raise OperationError("launcher app identity differs from the manifest; refusing")
+        if not dsk.launcher_matches(desktop, manifest, check_sha=False):
+            raise OperationError("launcher disagrees with the manifest (Exec or app ID); refusing")
     result = [desktop]
     shared = {
         Path(icon).resolve()
@@ -140,29 +141,40 @@ def _check_binary_owner(path: Path, app_id: str) -> None:
             raise OperationError(f"{path} is already recorded by '{other.app_id}'")
 
 
-def _publisher(info: AppImageInfo | Manifest) -> tuple[str, str] | None:
-    raw = info.update_information or ""
-    parts = raw.split("|")
-    if len(parts) == 5 and parts[0] == "gh-releases-zsync":
-        return parts[1].lower(), parts[2].lower()
-    source = info.update_source or {}
-    if source.get("provider") == "github":
-        owner, repo = source.get("owner"), source.get("repo")
-        if isinstance(owner, str) and isinstance(repo, str):
-            return owner.lower(), repo.lower()
-    return None
+def _store_target(name: str) -> Path:
+    if not name or name in {".", ".."} or any(c in name for c in "/\\\r\n\x00"):
+        raise OperationError("invalid target filename")
+    target = STORE_DIR / name
+    # GIO looks up the executable before expanding Exec field codes.
+    if "%" in str(target):
+        raise OperationError("percent in installed executable path; rename the file or store")
+    return target
 
 
-def _check_replacement_identity(info: AppImageInfo, previous: Manifest) -> None:
-    old_publisher = _publisher(previous)
-    new_publisher = _publisher(info)
-    if old_publisher and new_publisher and old_publisher != new_publisher:
+def _replacement_trash(
+    old: Path, target: Path, old_sha: str, new_sha: str, *, source: Path | None = None
+) -> Path | None:
+    """Keep the previous binary unless it is absent or the install reuses it."""
+    if not old.is_file():
+        return None
+    current = old.resolve()
+    if current == source or (current == target.resolve() and old_sha == new_sha):
+        return None
+    return unique_destination(TRASH_DIR, old.name)
+
+
+def _check_replacement_identity(
+    info: AppImageInfo,
+    previous: Manifest,
+    old_source: GitHubUpdateSource | None,
+    new_source: GitHubUpdateSource | None,
+) -> None:
+    if old_source and new_source and old_source.publisher != new_source.publisher:
         raise OperationError("replacement declares a different publisher; refusing")
     old_slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", previous.name).lower().strip("._-")
     if (
         info.slug not in {previous.app_id, old_slug}
         and info.display_name.casefold() != previous.name.casefold()
-        and not (old_publisher and old_publisher == new_publisher)
     ):
         raise OperationError(f"replacement identity does not match '{previous.app_id}'")
 
@@ -249,10 +261,7 @@ def _integration(
     sha = info.sha256
     if sha is None or (expected_sha is not None and sha != expected_sha):
         raise OperationError("source SHA-256 does not match the expected digest")
-    name = src.name
-    if Path(name).name != name or any(c in name for c in "/\\\r\n\x00"):
-        raise OperationError("invalid target filename")
-    target = STORE_DIR / name
+    target = _store_target(src.name)
     target_exists = _regular(target, STORE_DIR)
     _check_binary_owner(target, aid)
     launcher = dsk.desktop_path_for(aid)
@@ -261,22 +270,30 @@ def _integration(
         raise OperationError(f"{launcher} is NOT managed; refusing to overwrite a foreign launcher")
     old = Path(previous.appimage_path) if previous else None
     old_exists = old is not None and _regular(old)
+    # Inspection resolves symlinks. Compare directory entries through the same
+    # view, but keep configured paths in the plan, launcher and manifest.
+    old_resolved = old.resolve() if old is not None else None
+    target_resolved = target.resolve()
+    in_place = target_resolved == src
+    replaces_old = target_resolved == old_resolved
+    new_source = source_from_metadata(info.update_information, info.update_source)
+    old_source = None
     if previous:
         previous_paths = _owned_paths(previous)
-        _check_replacement_identity(info, previous)
+        old_source = source_from_manifest(previous)
+        _check_replacement_identity(info, previous, old_source, new_source)
         if old is not None:
             _check_binary_owner(old, aid)
-        if old_exists and old != src:
+        if old_exists and old_resolved != src:
             _owned_binary(previous)
     else:
         previous_paths = []
         if launcher_exists:
             raise OperationError("manifest missing for managed launcher; adopt it first")
 
-    in_place = target == src
-    if target_exists and not in_place and target != old:
+    if target_exists and not in_place and not replaces_old:
         raise OperationError(f"{target} already exists and is not this app's binary; refusing")
-    if old_exists and old == src and not in_place:
+    if old_exists and old_resolved == src and not in_place:
         raise OperationError("replacement source is the current binary but has a different target")
     known_machine = {
         "x86_64": 62,
@@ -290,20 +307,23 @@ def _integration(
     if known_machine is not None and machine != known_machine:
         raise OperationError("AppImage ELF architecture does not match this machine")
 
-    trash = unique_destination(TRASH_DIR, old.name) if old_exists and old != src else None
-    if target_exists and target == old and not in_place and previous and sha == previous.sha256:
-        trash = None  # exact reinstall; no binary swap needed
-    if previous and launcher_exists:
+    trash = (
+        _replacement_trash(old, target, previous.sha256, sha, source=src)
+        if previous and old is not None
+        else None
+    )
+    if old_resolved is not None and launcher_exists:
         with launcher.open(encoding="utf-8", newline="") as stream:
             initial_text = stream.read()
-        if not dsk.launcher_matches(launcher, previous, check_sha=False):
-            raise OperationError(
-                "launcher Exec or app identity differs from the manifest; refusing"
-            )
-        text = dsk.update_managed_desktop(initial_text, aid, target, sha, info.desktop.version)
+        text = dsk.update_managed_desktop(
+            initial_text, aid, target, sha, info.desktop.version, previous_binary=old_resolved
+        )
     else:
         text = dsk.render_desktop(info, aid, target, extra_args=extra_args)
 
+    update_info, update_meta = info.update_information, info.update_source
+    if feed := new_source or old_source:
+        update_info, update_meta = feed.manifest_fields()
     manifest_path = Manifest.path_for(aid)
     with tempfile.TemporaryDirectory(prefix="appimagectl-integration-") as td:
         tmp = Path(td)
@@ -404,8 +424,8 @@ def _integration(
                     if previous and launcher_exists
                     else info.desktop.mime_types,
                     source_path or str(src),
-                    info.update_information or (previous.update_information if previous else None),
-                    info.update_source or (previous.update_source if previous else None),
+                    update_info,
+                    update_meta,
                 )
                 manifest.save()
                 if source_trash is not None:

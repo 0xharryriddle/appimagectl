@@ -9,8 +9,10 @@ than duplicating an app store or another Linux package manager.
 
 Implemented in this release (see [local verification snapshot](status.json)):
 
-- Local replacement with explicit preview; managed launcher and manifest reconciliation.
-- GitHub releases from `.upd_info` and Electron GitHub metadata, including a size/digest gate.
+- Local replacement with explicit preview; managed launcher and manifest reconciliation,
+  including same-path recovery through a symlinked store.
+- GitHub releases from `.upd_info` and Electron GitHub metadata, with a size/digest
+  gate and separate checks for the asset location and application identity.
 - Passive metadata extraction, safer file ownership and rollback on ordinary errors.
 - GUI update confirmation, explicit install review and isolated desktop testing.
 - GitHub Actions verification/build workflow and updated user/contributor documentation.

@@ -16,8 +16,10 @@ the applicable plan or inputs at confirmation.
   Old version-1 manifests can be read without the optional `update_source`.
 - `fileops.py`, `core.py`: writer exclusion, non-clobbering binary moves,
   rollback of ordinary exceptions, and the shared install/replace path.
+- `update_source.py`: one validated GitHub source for discovery and publisher
+  comparison; recover legacy metadata only from a digest-matching binary.
 - `updates.py`: public GitHub release discovery, version/asset selection,
-  download size and digest checks, and release-to-install handoff.
+  authorized asset redirects, download size and digest checks, and handoff.
 - `maintenance.py`: directory cleanup plans, integrity checks, discovery and
   trash operations.
 
@@ -35,7 +37,8 @@ the applicable plan or inputs at confirmation.
    overwriting an unrelated file.
 4. Publish integration files and the manifest with same-directory temporary
    files. Replacements of existing launchers preserve the main Exec argument
-   tail and the remaining launcher text; refresh main-group provenance.
+   tail and custom launcher fields; refresh main-group provenance and any
+   main-group `TryExec` that pointed to the previous managed executable.
 5. Refresh desktop caches and report their notes separately. If a write in
    the transaction body fails, undo completed operations; an incomplete
    rollback is an error, not a success receipt.
@@ -52,7 +55,7 @@ made before it was asked to repair an installation.
 | --- | --- |
 | Power loss or SIGKILL | Each file is published atomically where applicable; a durable multi-file recovery journal is not implemented. Old binaries may be in trash and integration may require repair. |
 | Concurrent external tools | The lock coordinates cooperating AppImageCtl writers, not application auto-updaters or hostile same-user filesystem changes. Close the app before updating or cleaning. |
-| App identity | App ID/name and recorded publisher metadata constrain replacement. This is not a signed identity or an independent trust root. Explicit local replacement requires operator trust. |
+| App identity | App ID/name must match independently of the publisher repository. This is not a signed identity or an independent trust root. Explicit local replacement requires operator trust. |
 | Container formats | Passive extraction supports ordinary type-2 ELF/SquashFS layouts via the system reader. Legacy type-1, uncommon offsets, unsupported filesystems and non-PNG icon-only payloads are not fully covered. |
 | Desktop semantics | GTK/GIO checks are not proof of compatibility with every desktop shell. Main launcher Exec is refreshed; custom desktop action commands can still contain obsolete paths. |
 | Data cleanup | App data discovery is name-based; a preview and confirmation are required and shared names can need manual handling. It is not an authoritative per-app data inventory. |
