@@ -1,0 +1,24 @@
+{
+  "version": "0.3.0",
+  "scope": "local verification snapshot for 0.3.0",
+  "verification": {
+    "pytest_passed": 127,
+    "local_python": ["3.11.14", "3.14.4"],
+    "isolated_cli_lifecycle": "passed",
+    "gtk_install_and_update_interactions": "passed",
+    "public_screenshot_capture": {
+      "count": 4,
+      "source": "real GTK windows, fictional AppImages, isolated XDG",
+      "ocr_personal_path_check": "passed",
+      "independent_visual_review": "not performed"
+    },
+    "github_workflow": "see Verify and build on GitHub for the tagged run"
+  },
+  "remaining_work": [
+    {"id": "durable-recovery", "status": "planned"},
+    {"id": "external-change-discovery", "status": "planned"},
+    {"id": "linux-distribution", "status": "planned"},
+    {"id": "additional-update-sources", "status": "planned"},
+    {"id": "broader-desktop-compatibility", "status": "planned"}
+  ]
+}

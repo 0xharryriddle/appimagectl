@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "appimagectl"
-version = "0.2.2"
+version = "0.3.0"
 description = "Install, uninstall, inspect, update and clean AppImages with safe desktop integration"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -28,7 +28,7 @@ dependencies = []
 
 [project.optional-dependencies]
 gui = ["PyGObject>=3.46"]
-dev = ["pytest>=8", "ruff>=0.6"]
+dev = ["pytest>=8", "ruff>=0.6", "build>=1.2", "Pillow>=10"]
 
 [project.urls]
 Repository = "https://github.com/0xharryriddle/appimagectl"

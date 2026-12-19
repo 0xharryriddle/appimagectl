@@ -1,146 +1,150 @@
 #!/usr/bin/env python3
-"""Build a sanitized demo environment for README screenshots.
+"""Create an isolated demo with real, tiny type-2 AppImages and test data.
 
-Creates a scratch XDG tree with two fictional-but-realistic managed apps
-(rendered through the same desktop/manifest writers the tool uses in
-production), so screenshots never leak the operator's real home paths, app
-inventory, timestamps, or versions.
-
-Usage:
-  python3 scripts/make_demo_env.py <dest>          # build env
-  DISPLAY=:77 XDG_*_HOME/<dest> ... shot_gui.py    # screenshot with env set
+The ELF stub supplies the container layout, not an AppImage runtime. These
+fixtures are for passive inspection and integration tests, not GUI launch.
 """
+
 from __future__ import annotations
 
-import json
+import argparse
 import os
+import platform
 import shutil
-import sys
+import struct
+import subprocess
+import zlib
 from pathlib import Path
 
-DEST = Path(sys.argv[1])
-# Set XDG paths BEFORE importing appimagectl modules: they resolve once at
-# import time and must point at the demo tree, not the operator's real home.
-os.environ["HOME"] = str(DEST / "home")
-os.environ["XDG_DATA_HOME"] = str(DEST / "data")
-os.environ["XDG_CONFIG_HOME"] = str(DEST / "config")
-os.environ["XDG_CACHE_HOME"] = str(DEST / "cache")
-os.environ["APPIMAGECTL_STORE"] = str(DEST / "Applications")
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-
-from appimagectl import desktop as dsk  # noqa: E402
-from appimagectl.appimage import AppImageInfo, DesktopMeta  # noqa: E402
-from appimagectl.manifest import SCHEMA_VERSION, Manifest, now_iso  # noqa: E402
-
-DEMO_APPS = [
-    {
-        "app_id": "timeline",
-        "name": "Timeline",
-        "comment": "Time-tracking dashboard",
-        "icon": "timeline",
-        "categories": "Office;",
-        "version": "3.14.2",
-        "binary": "Timeline-3.14.2-x86_64.AppImage",
-        "sha": "a" * 64,
-        "wm": "Timeline",
-        "mime": [],
-    },
-    {
-        "app_id": "notesync",
-        "name": "Notesync",
-        "comment": "Offline-first markdown notes",
-        "icon": "notesync",
-        "categories": "Utility;",
-        "version": "1.8.0",
-        "binary": "notesync-1.8.0-x86_64.AppImage",
-        "sha": "b" * 64,
-        "wm": "notesync",
-        "mime": ["x-scheme-handler/notesync"],
-    },
-]
+def _chunk(tag: bytes, data: bytes) -> bytes:
+    payload = tag + data
+    return struct.pack(">I", len(data)) + payload + struct.pack(">I", zlib.crc32(payload))
 
 
-def build(dest: Path) -> None:
-    if dest.exists():
-        shutil.rmtree(dest)
-    data_home = dest / "data"
-    config_home = dest / "config"
-    store = dest / "Applications"
-    (dest / "home").mkdir(parents=True, exist_ok=True)
-    for d in (
-        data_home / "applications",
-        data_home / "icons" / "hicolor" / "256x256" / "apps",
-        config_home,
-        store,
-    ):
-        d.mkdir(parents=True, exist_ok=True)
-
-    for app in DEMO_APPS:
-        binary = store / app["binary"]
-        binary.write_bytes(b"\x7fELF" + b"\x00" * 8192)  # placeholder payload
-        binary.chmod(0o755)
-
-        meta = DesktopMeta(
-            name=app["name"],
-            comment=app["comment"],
-            icon=app["icon"],
-            categories=app["categories"],
-            mime_types=app["mime"],
-            startup_wm_class=app["wm"],
-            version=app["version"],
-        )
-        info = AppImageInfo(
-            path=binary,
-            size_bytes=binary.stat().st_size,
-            appimage_type=2,
-            sha256=app["sha"],
-            desktop=meta,
-        )
-        text = dsk.render_desktop(info, app["app_id"], binary)
-        desktop_file = dsk.write_desktop(text, app["app_id"])
-
-        # a real PNG so the launcher row has an icon
-        icon = data_home / "icons" / "hicolor" / "256x256" / "apps" / f"{app['icon']}.png"
-        color = (220, 120, 90) if app["app_id"] == "timeline" else (90, 140, 220)
-        icon.write_bytes(_solid_png(color))
-
-        m = Manifest(
-            schema_version=SCHEMA_VERSION,
-            app_id=app["app_id"],
-            name=app["name"],
-            appimage_path=str(binary),
-            sha256=app["sha"],
-            version=app["version"],
-            installed_at=now_iso(),
-            desktop_file=str(desktop_file),
-            icon_files=[str(icon)],
-            mime_types=app["mime"],
-            source_path="/tmp/demo-download/",
-            update_information=None,
-        )
-        # write manifest directly to the demo data home (not the real state dir)
-        manifest_path = data_home / "appimagectl" / "apps" / f"{app['app_id']}.json"
-        manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        manifest_path.write_text(json.dumps(m.__dict__, indent=2) + "\n")
-
-    print(f"demo env at {dest}")
+def _icon(rgb: bytes) -> bytes:
+    size = 64
+    header = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    scanline = b"\0" + rgb * size
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", header)
+        + _chunk(b"IDAT", zlib.compress(scanline * size))
+        + _chunk(b"IEND", b"")
+    )
 
 
-def _solid_png(rgb):
-    """A minimal valid PNG (1x1 solid color) built without PIL."""
-    import struct
-    import zlib
+def make_image(root: Path, name: str, version: str, color: bytes, *, symlink: bool) -> Path:
+    app_id = name.lower()
+    archive_tree = root / f"{app_id}-{version}.AppDir"
+    archive_tree.mkdir()
+    entry = archive_tree / f"{app_id}.desktop"
+    if symlink:
+        target = Path("usr/share/applications") / entry.name
+        entry.symlink_to(target)
+        entry = archive_tree / target
+        entry.parent.mkdir(parents=True)
+    entry.write_text(
+        f"[Desktop Entry]\nName={name}\nType=Application\nExec=AppRun %U\nIcon={app_id}\n"
+        f"Comment=Fictional app for the AppImageCtl demo\nCategories=Utility;\n"
+        f"X-AppImage-Version={version}\n",
+        encoding="utf-8",
+    )
+    icon = archive_tree / f"usr/share/icons/hicolor/64x64/apps/{app_id}.png"
+    icon.parent.mkdir(parents=True)
+    icon.write_bytes(_icon(color))
+    resources = archive_tree / "resources"
+    resources.mkdir()
+    (resources / "app-update.yml").write_text(
+        "provider: github\nowner: example\nrepo: demo-app\n", encoding="utf-8"
+    )
+    squash = root / f"{app_id}-{version}.sqfs"
+    subprocess.run(
+        [
+            "mksquashfs",
+            str(archive_tree),
+            str(squash),
+            "-quiet",
+            "-no-progress",
+            "-processors",
+            "1",
+            "-noappend",
+            "-no-xattrs",
+            "-mkfs-time",
+            "0",
+            "-all-time",
+            "0",
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+    if platform.machine() not in {"x86_64", "aarch64"}:
+        raise RuntimeError("demo builder expects a 64-bit x86 or Arm host")
+    executable = bytearray(Path(shutil.which("true", path=os.defpath) or "/bin/true").read_bytes())
+    if executable[:6] != b"\x7fELF\x02\x01":
+        raise RuntimeError("demo builder needs a little-endian ELF64 /bin/true")
+    section_table = struct.unpack_from("<Q", executable, 40)[0]
+    width, count = struct.unpack_from("<HH", executable, 58)
+    offset = section_table + width * count
+    if not 64 < offset <= len(executable):
+        raise RuntimeError("unexpected demo ELF layout")
+    executable[8:11] = b"AI\x02"
+    candidate = root / f"{name}-{version}.AppImage"
+    candidate.write_bytes(executable[:offset] + squash.read_bytes())
+    return candidate
 
-    def chunk(tag, data):
-        c = struct.pack(">I", len(data)) + tag + data
-        return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
 
-    sig = b"\x89PNG\r\n\x1a\n"
-    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
-    raw = b"\x00" + bytes(rgb)
-    return sig + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+def _build(root: Path) -> None:
+    if root.exists() or root.is_symlink():
+        raise SystemExit(f"Refusing to reuse an existing directory: {root}")
+    root.mkdir(mode=0o700)
+    downloads = root / "Downloads"
+    downloads.mkdir()
+    timeline = make_image(downloads, "Timeline", "3.14.2", b"\x36\x70\x89", symlink=True)
+    old_notes = make_image(downloads, "Notesync", "1.8.0", b"\x3d\x6e\x4c", symlink=False)
+    new_notes = make_image(downloads, "Notesync", "1.9.0", b"\x43\x71\x53", symlink=True)
+    make_image(downloads, "Orbit", "2.4.0", b"\x53\x66\x80", symlink=True)
+    os.environ.update(
+        {
+            "HOME": str(root),
+            "XDG_DATA_HOME": str(root / "data"),
+            "XDG_CONFIG_HOME": str(root / "config"),
+            "XDG_STATE_HOME": str(root / "state"),
+            "XDG_CACHE_HOME": str(root / "cache"),
+            "APPIMAGECTL_STORE": str(root / "Applications"),
+        }
+    )
+    from appimagectl.core import op_install
+    from appimagectl.manifest import Manifest
+
+    for source in (timeline, old_notes):
+        report = op_install(source)
+        assert report["app"]["metadata_available"] and report["installed"]["icon_count"] == 1
+        manifest = Manifest.load(report["app_id"])
+        assert manifest is not None
+        manifest.installed_at = "2025-01-01T12:00:00+00:00"
+        manifest.save()
+    old_binary = root / "Applications" / old_notes.name
+    old_binary.rename(old_binary.with_name(new_notes.name))
+    with old_binary.with_name(new_notes.name).open("wb") as stream:
+        stream.write(new_notes.read_bytes())
+    print("Demo: 2 managed apps; Notesync has a relocated 1.9.0 file")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path)
+    parser.add_argument(
+        "--fixture-only", action="store_true", help="write only Smoke-1.0.0.AppImage"
+    )
+    args = parser.parse_args()
+    root = args.root.absolute()
+    if args.fixture_only:
+        root.mkdir(mode=0o700)
+        print(make_image(root, "Smoke", "1.0.0", b"\x36\x70\x89", symlink=True))
+    else:
+        _build(root)
 
 
 if __name__ == "__main__":
-    build(Path(sys.argv[1]))
+    main()

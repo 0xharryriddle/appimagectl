@@ -4,6 +4,39 @@ All notable changes to appimagectl are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-19
+
+### Added
+
+- Replace or reconcile a managed installation with `update --from-file`, with
+  a local dry run and optional expected SHA-256.
+- GTK install and update previews, including an explicit path for recovery
+  after an app renames its own binary. Regenerated screenshots use the real UI.
+- GitHub Actions verification, GTK smoke, and builds of wheel, sdist and
+  `SHA256SUMS`.
+
+### Fixed
+
+- Read `.upd_info` from the ELF string section without corrupting delimiters;
+  recognize Electron GitHub metadata and recover legacy manifests' update
+  sources from their verified binaries when possible.
+- Repository updates select a matching AppImage, reject downgrades and check
+  release size/SHA-256 before publishing the replacement. Launcher Exec and
+  recorded provenance now agree after update.
+- Refuse foreign launchers even with `install --force`. Preserve previously
+  retained trash entries and refuse unrelated files at a destination.
+- Stage install/replacement writes and roll back on ordinary failures. Keep
+  application data separate and preview cleanup and trash operations.
+- Run `verify.sh` with an isolated store and real SquashFS metadata, instead
+  of relying on a user's live installations to be healthy.
+
+### Changed
+
+- Inspect type-2 payloads with `unsquashfs` without executing the AppImage.
+  Deep reads need `squashfs-tools`; other layouts may report header-only data.
+- `install --move` moves the source to recoverable trash. New launchers no
+  longer add `--no-sandbox` by default; existing custom arguments are preserved.
+
 ## [0.2.2] - 2026-11-16
 
 ### Added

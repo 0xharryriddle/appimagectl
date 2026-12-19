@@ -1,0 +1,5 @@
+include verify.sh
+include CONTRIBUTING.md SECURITY.md
+recursive-include scripts *.py
+recursive-include docs *.md *.png status.json
+recursive-include tests *.py

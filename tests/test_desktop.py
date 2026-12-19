@@ -45,7 +45,7 @@ def test_slug_falls_back_to_filename():
 def test_render_replaces_apprun_with_absolute_path(sandbox):
     dsk = sandbox["desktop"]
     target = Path("/home/u/Applications/agent-orchestrator-linux-x64.AppImage")
-    text = dsk.render_desktop(_info(), "agent-orchestrator", target)
+    text = dsk.render_desktop(_info(), "agent-orchestrator", target, extra_args="--no-sandbox")
     assert f'Exec="{target}" "--no-sandbox" %U' in text
     assert "AppRun" not in text
 
@@ -55,6 +55,16 @@ def test_render_honours_empty_extra_args(sandbox):
     target = Path("/home/u/Applications/x.AppImage")
     text = dsk.render_desktop(_info(), "x", target, extra_args="")
     assert f'Exec="{target}" %U' in text
+
+
+def test_literal_exec_path_round_trips(sandbox):
+    dsk = sandbox["desktop"]
+    path = sandbox["store"] / "report $draft `notes` 100%.AppImage"
+    text = dsk.render_desktop(_info(), "test", path)
+    launcher = dsk.write_desktop(text, "test")
+    assert dsk.launcher_binary(launcher) == path
+    ok, note = dsk.validate_desktop(launcher)
+    assert ok, note
 
 
 def test_render_carries_provenance_keys(sandbox):

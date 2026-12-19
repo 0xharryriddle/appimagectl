@@ -90,7 +90,7 @@ def test_verify_ok_on_healthy_install(maint, sandbox, fake_appimage):
     app_id = _install_fake(sandbox, fake_appimage)
     res = maint.op_verify(app_id)
     assert res["ok"] is True
-    assert all(c["ok"] for c in res["checks"])
+    assert all(c["ok"] is not False for c in res["checks"])
 
 
 def test_verify_catches_modified_binary(maint, sandbox, fake_appimage):

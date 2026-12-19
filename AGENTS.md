@@ -25,7 +25,11 @@ Rules for any agent working in this repository.
    requires `--yes` and prints the list first.
 6. Every destructive operation supports `--dry-run` and shows the exact plan.
 - Any change touching these rules must update the tests that pin them
-  (`tests/test_core.py` refusal tests).
+  (`tests/test_core.py`, `tests/test_filesystem_safety.py`, `tests/test_replacement.py`,
+  and `tests/test_updates.py`). Foreign launchers must remain protected even with `--force`.
+- Inspection is passive. Do not execute an incoming AppImage to inspect its payload.
+- The writer lock coordinates AppImageCtl mutations; ordinary-error rollback is not a
+  power-loss recovery journal.
 
 ## Tests
 - Run: `./verify.sh` (ruff + pytest + CLI smoke).

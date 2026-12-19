@@ -1,247 +1,155 @@
-# appimagectl
+# AppImageCtl
 
-> Install, uninstall, inspect, update and clean AppImages — with safe desktop
-> integration on Linux. CLI core with JSON output, plus a GTK4/libadwaita GUI.
+[![Verify and build](https://github.com/0xharryriddle/appimagectl/actions/workflows/ci.yml/badge.svg)](https://github.com/0xharryriddle/appimagectl/actions/workflows/ci.yml)
+[![GitHub release](https://img.shields.io/github/v/release/0xharryriddle/appimagectl)](https://github.com/0xharryriddle/appimagectl/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-**Why this exists:** the usual AppImage workflow is download → chmod +x →
-hand-write a `.desktop` entry → pray the icon lands. And uninstalling is
-worse: nobody remembers which files were created. `appimagectl` makes install
-one command and makes **uninstall provably safe** — it only ever deletes files
-it can prove it created.
+**Keep your AppImages integrated, even when an update changes the filename.**
 
-## Screenshots
-
-<p align="center">
-  <img src="docs/screenshots/appimagectl-main.png" alt="AppImage Control main window" width="720"/>
-</p>
-
-The main window: inventory on the left, evidence for the selected app on the
-right. Every value shown comes from the same code path the CLI reports —
-nothing is faked.
+AppImageCtl is a local Linux AppImage manager with a GTK4/libadwaita interface
+and a scriptable Python CLI. It records each app's integration files and
+binary checksum so you can inspect, repair, upgrade and remove apps without
+losing track of their paths.
 
 <p align="center">
-  <img src="docs/screenshots/appimagectl-install.png" alt="AppImage Control install dialog" width="720"/>
+  <img src="docs/screenshots/appimagectl-main.png" alt="AppImageCtl inventory, integration state and update actions" width="860"/>
 </p>
 
-The install dialog: inspect-then-confirm. Nothing is written until
-**Install** is pressed, and the dialog shows exactly what will be written.
+## Get started
 
-## Features
+Requirements: Linux, Python 3.11+, and the SquashFS and desktop utilities.
+For Ubuntu/Debian-family systems with GTK 4.12+ and libadwaita 1.4+ (e.g.
+Ubuntu 24.04), install the system dependencies using your package manager:
 
-- **Install** — validates the file is a real AppImage (ELF + `AI\x02` magic),
-  extracts only the `.desktop` entry and hicolor icons from the payload (never
-  the whole 180 MB), SHA-256 verifies the copy, writes a managed launcher,
-  validates it with `desktop-file-validate`, refreshes caches.
-- **Safe uninstall** — deletes only manifest-listed files; moves the binary to
-  trash (never hard-deletes it); refuses to touch launchers it did not create.
-- **Adopt / repair launcher** — claim a manual install or explicitly restore a
-  lost managed marker. Recovery checks the existing manifest's launcher path,
-  binary path and SHA-256, keeping the manifest and other launcher fields intact.
-- **Clean** — move an app's user data (config/cache/data/state/dot-dirs) to
-  trash; warns when the app is still running.
-- **Verify** — re-hash the binary against the manifest, check launcher
-  marker, icons, shell registration.
-- **Trash** — `list`, `restore`, `empty` for uninstalled binaries and cleaned
-  data. `trash empty` is the ONLY place data is permanently deleted, and it
-  requires `--yes`.
-- **Updates** — query embedded GitHub release update information, download and
-  swap in the new version (old binary to trash). Reports honestly when an
-  AppImage ships no update metadata (Electron-built AppImages omit it).
-- **GUI** — GTK4 + libadwaita front end (thin layer over the CLI core).
-- **Machine-readable** — every command emits JSON with `--json`.
-- **Dry-run everywhere** — every destructive command prints its exact plan
-  first.
-
-## Install
-
-Requirements: Python ≥ 3.11, and for the GUI `gir1.2-gtk-4.0 gir1.2-adw-1`
-(GTK4 + libadwaita) with PyGObject.
-
-```bash
-git clone <your-repo-url> && cd appimagectl
-python3 -m venv --system-site-packages .venv   # PyGObject comes from the system
-./.venv/bin/pip install -e .
-appimagectl --version
+```sh
+sudo apt install python3-venv python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 \
+  squashfs-tools binutils desktop-file-utils libgtk-3-bin xdg-utils
 ```
 
-Or without a venv:
+Download the wheel and `SHA256SUMS` from the [latest GitHub release](https://github.com/0xharryriddle/appimagectl/releases/latest).
+Verify the wheel against the checksum in the release, then install into a
+virtual environment with access to the system PyGObject packages. You can
+also install from source; no PyPI publication is required.
 
-```bash
-pip install --user .
-appimagectl --version
+```sh
+git clone https://github.com/0xharryriddle/appimagectl.git
+cd appimagectl
+python3 -m venv --system-site-packages .venv
+.venv/bin/pip install .
+.venv/bin/appimagectl --version
 ```
 
-## Usage
+For the 0.3.0 release, the version command returns `appimagectl 0.3.0`.
+See [installation and troubleshooting](docs/usage.md) for dependency details,
+wheel installation, and compatibility with older manifests. A Python-only
+installation can use the CLI without the GTK packages. Install AppImages from
+publishers you trust; some applications need additional FUSE packages to run.
 
-```text
-appimagectl install /path/to/App.AppImage     # integrate into the desktop
-appimagectl inspect /path/to/App.AppImage     # read metadata, touch nothing
-appimagectl adopt app-id                      # claim an existing manual install
-appimagectl uninstall app-id                  # remove launcher+icons, trash binary
-appimagectl clean app-id                      # move user data (config/cache/dotdirs) to trash
-appimagectl verify app-id                     # re-hash binary + check every installed file
-appimagectl trash list|restore <name>|empty   # manage trashed binaries and cleaned data
-appimagectl check-update app-id               # query GitHub release upd_info (network)
-appimagectl update app-id                     # download and swap in the newer version
-appimagectl scan [dirs]                       # find AppImage files (default ~/Downloads, Desktop, ~/.local/bin)
-appimagectl list                              # managed apps + health
-appimagectl doctor                            # environment + install integrity
-appimagectl run app-id                        # launch a managed app
-appimagectl gui                               # GTK4 front end
-```
+## What it does
 
-Every command supports `--json` for machine-readable output. Add
-`--dry-run` to any destructive command to see the plan without touching the
-system.
+- **Integrate:** inspect the metadata of type-2 AppImages without executing
+  their runtime, copy binaries into a configurable store, verify the copy's
+  SHA-256, and create a desktop launcher and PNG icons.
+- **Repair and replace:** explicitly select a trusted file when a publisher's
+  updater has renamed or replaced your managed binary. Update the manifest,
+  launcher target and checksum together; preserve custom main Exec arguments.
+- **Check for updates:** read GitHub release sources declared in `.upd_info`
+  or Electron's `resources/app-update.yml`. Compare recognizable versions,
+  select an AppImage for the host architecture, and check GitHub's asset size
+  and SHA-256 before replacement. Keep the old binary in trash.
+- **Verify and diagnose:** distinguish missing files, mismatched hashes,
+  broken launcher provenance and unavailable desktop registration checks.
+- **Remove:** uninstall manifest-listed integration files and move the binary
+  to trash. Clean user data separately with explicit confirmation.
+- **Automate:** JSON output for CLI operations, exact local mutation previews,
+  a non-overwriting trash, and an explicit confirmation before permanent
+  deletion.
 
-### Recover a launcher that lost its managed marker
+## Repair a broken update
 
-An application or another tool can rewrite its desktop entry and remove
-`X-AppImageCtl-Managed=true`. Uninstall still refuses that launcher, including
-in dry-run mode. In the GUI, use **Repair launcher → Repair**, review the plan,
-then confirm; **Uninstall** becomes available after recovery.
+A common failure is an app updating itself from a versioned filename to a new
+one, while the old launcher still points to the removed file. The inventory
+flags the installation and lets you explicitly select the replacement:
 
-The existing `adopt` command performs the same explicit recovery. With an
-existing manifest, it refuses a different launcher/binary path, a changed
-binary hash, a symlinked launcher or ambiguous desktop entry. It does not
-rebuild the manifest or expand the list of files managed by uninstall.
+<p align="center">
+  <img src="docs/screenshots/appimagectl-recovery.png" alt="Notesync with a missing binary and a replacement action" width="860"/>
+</p>
+<p align="center">
+  <img src="docs/screenshots/appimagectl-update.png" alt="Replacement preview with versions, file path, digest and integration writes" width="510"/>
+</p>
 
-Verified on an installed ZCode binary:
+Use **Update → From file…** and review the plan. On the CLI that workflow is
+`appimagectl update APP_ID --from-file PATH --dry-run`, followed by the same
+command without `--dry-run`. If the publisher provides a trusted SHA-256, pass
+it as `--sha256`. A missing managed marker is a different problem: use the
+explicit **Repair launcher** workflow (`adopt`) when the recorded binary and
+launcher still match.
 
-```bash
-appimagectl --json adopt zcode \
-  --binary "$HOME/Applications/ZCode-3.10.1-linux-x64.AppImage" --dry-run
-```
+## Inspect before integrating
 
-The command returned `"ok": true`, `"dry_run": true`, and a plan restoring
-`X-AppImageCtl-Managed=true`, `X-AppImageCtl-Id=zcode` and the binary's matching
-`X-AppImageCtl-Sha256`. Dry-run did not change the launcher or manifest.
+<p align="center">
+  <img src="docs/screenshots/appimagectl-install.png" alt="Real GTK inspection dialog for a fictional Orbit AppImage" width="520"/>
+</p>
 
-Executing the same adoption without `--dry-run` returned `"ok": true`; the
-original manifest stayed byte-for-byte identical. The subsequent
-`appimagectl --json verify zcode` returned `"ok": true` for all four checks.
-`appimagectl --json uninstall zcode --dry-run` then listed the launcher,
-nine recorded icons and the binary's trash destination. Finally,
-`appimagectl --json uninstall zcode` returned `"ok": true`, removed those
-ten integration files and moved the binary into trash. Its SHA-256 still
-matched the original manifest; ZCode was no longer registered in the shell.
+All four screenshots are captures of the actual GTK app with fictional files
+and isolated XDG paths. The AppImages in the demo have real ELF/SquashFS
+container metadata, not a runnable application payload. See the [contributor
+instructions](CONTRIBUTING.md) to regenerate the captures and exercise the
+same update/install confirmation paths.
 
+## CLI at a glance
 
-### Quick tour
+| Command | Purpose |
+| --- | --- |
+| `inspect PATH` | Metadata, hash and detected update source |
+| `install PATH` | Integrate a trusted local AppImage |
+| `list` / `scan [DIRS...]` | Managed inventory / discover files |
+| `verify APP_ID` / `doctor` | Integrity / environment and launcher health |
+| `check-update APP_ID` | Inspect upstream releases without a download |
+| `update APP_ID` | Download and integrate a verified release |
+| `update APP_ID --from-file PATH` | Explicit local replacement or reconciliation |
+| `adopt APP_ID` | Adopt or repair an existing launcher |
+| `run APP_ID` / `gui` | Launch an app / open the GTK interface |
+| `uninstall APP_ID` / `clean APP_ID` | Remove integration / preview user-data moves |
+| `trash list`, `trash restore NAME`, `trash empty` | Inspect or manage recoverable files |
 
-```bash
-# 1. Inspect what you are about to install (read-only)
-appimagectl inspect ~/Downloads/MyApp-x86_64.AppImage
+Use `--json` before or after data-returning commands for automation. `--dry-run` reports
+local mutations; network-update previews preserve existing icon paths and
+bookkeeping. See [the user guide](docs/usage.md) for the actual operation
+boundaries and examples.
 
-# 2. Install it
-appimagectl install ~/Downloads/MyApp-x86_64.AppImage
+## Safety and limitations
 
-# 3. See everything you manage — with health checks
-appimagectl list
+- Uninstall requires a valid per-app manifest and refuses a foreign launcher
+  even when `install --force` is requested. An unexpected existing binary
+  or mismatched checksum requires explicit reconciliation.
+- Binary copies are checked against the source. Release downloads require a
+  usable GitHub SHA-256 digest and size. This is integrity verification, not
+  independent publisher signature verification or malware detection.
+- Uninstalled/replaced binaries and explicitly cleaned user-data directories
+  move to unique trash paths; only `trash empty --yes` permanently deletes
+  the listed trash contents. `install --move` also retains the source in trash.
+- CLI and GUI mutations cooperate on a writer lock and roll back completed
+  changes on ordinary I/O failures. This is not a complete crash-recovery
+  journal or protection against other processes changing the same files.
+- Passive type-2 inspection uses system `unsquashfs` and `readelf`. Unsupported
+  container metadata is reported honestly. The manager does not sandbox an
+  app when you choose to launch it. New installations do not disable Electron
+  sandboxing by default.
+- Application-owned auto-updaters are independent of AppImageCtl. Use the
+  replacement workflow after an external update, or let AppImageCtl manage
+  the updates for apps with a supported source. There is no automatic
+  background application monitoring.
 
-# 4. Re-verify integrity later (hash the binary against the manifest)
-appimagectl verify myapp
+Details: [architecture](docs/architecture.md) · [security policy](SECURITY.md) ·
+[roadmap](docs/roadmap.md).
 
-# 5. Check for a newer release from the app's embedded update source
-appimagectl check-update myapp
-appimagectl update myapp
+## Contributing
 
-# 6. Remove it — launcher + icons deleted, binary moved to trash
-appimagectl uninstall myapp
-appimagectl trash list
-appimagectl trash restore MyApp-x86_64.AppImage   # changed your mind? restore
-```
+Run `./verify.sh` from an editable development install. The gate uses an
+isolated synthetic type-2 AppImage and checks the CLI, desktop integration,
+checksum verification and trash round trip. See [CONTRIBUTING.md](CONTRIBUTING.md)
+for the full verification and GUI capture procedure.
 
-## How install works
-
-1. Verify the file is a real AppImage (ELF + `AI\x02` magic at offset 8).
-2. Extract only the `.desktop` entry and hicolor icons from the payload —
-   never the whole ~180 MB — and SHA-256 the file.
-3. Copy to `~/Applications` (configurable via `APPIMAGECTL_STORE`), chmod +x,
-   verify the copy byte-for-byte, then delete the copy on mismatch.
-4. Write a **managed** `.desktop` entry: same Name/Icon/Categories as the
-   AppImage declares, Exec rebuilt to the absolute path, plus provenance keys:
-
-   ```ini
-   X-AppImageCtl-Managed=true
-   X-AppImageCtl-Id=myapp
-   X-AppImageCtl-Sha256=<hex>
-   ```
-
-5. Validate with `desktop-file-validate` — roll back everything on failure.
-6. Refresh desktop + icon caches. Record a manifest in
-   `~/.local/share/appimagectl/apps/<app-id>.json` listing **every file
-   created**.
-
-## Safety model
-
-| Rule | What it means |
-|---|---|
-| Manifest-only deletion | `uninstall` deletes exactly the files recorded at install time. No manifest → no deletion. |
-| Managed-marker guard | A `.desktop` file without `X-AppImageCtl-Managed=true` is treated as foreign. Install refuses to overwrite it; uninstall refuses to delete it. |
-| Trash, not delete | `uninstall` and `clean` MOVE the binary/data to `~/.local/share/appimagectl/trash/`. Only `trash empty --yes` unlinks data. |
-| SHA-verified copy | The installed binary is hashed and compared to the source before install completes; mismatch → the copy is removed. |
-| Dry-run first | Every destructive command prints its planned file changes before executing; `--yes` is required where permanent deletion or user-data moves are involved. |
-| Honest updates | `check-update` reports `not updatable` when the AppImage embeds no usable update information instead of inventing one. |
-
-The result: `appimagectl` can never damage a launcher created by apt, flatpak,
-or your own hand.
-
-## Update sources
-
-AppImages embed an `update_information` string (per the
-[AppImage specification](https://docs.appimage.org/packaging-guide/optional/updates.html)).
-`appimagectl` understands the GitHub form
-(`gh-releases-zsync|owner|repo|latest|*x86_64.AppImage`) and queries the public
-GitHub releases API. No token is required for public repos.
-
-Most Electron-built AppImages (ZCode, Cursor, Agent Orchestrator, ...) carry an
-**empty** `.upd_info` section: there is no zsync/GitHub metadata to consume, so
-no update tool can help. In that case updating means downloading the new
-release and re-running `install`.
-
-## Configuration
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `APPIMAGECTL_STORE` | `~/Applications` | Where integrated binaries live |
-| `XDG_DATA_HOME` | `~/.local/share` | Launchers, icons, manifests, trash |
-| `XDG_CONFIG_HOME` | `~/.config` | `mimeapps.list` |
-
-Everything respects XDG base-directory environment variables.
-
-## Development
-
-```bash
-python3 -m venv --system-site-packages .venv   # PyGObject comes from the system
-./.venv/bin/pip install -e '.[dev]'
-./verify.sh                                    # ruff + pytest + CLI smoke
-```
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the full contributor guide —
-including how screenshots are regenerated (they are real captures, never
-mockups).
-
-## Project layout
-
-```text
-src/appimagectl/
-  paths.py       XDG paths, constants
-  appimage.py    magic/ELF inspection, .desktop parsing, icon extraction
-  manifest.py    per-app install manifest (the file list that makes uninstall safe)
-  desktop.py     render/validate .desktop entries, icon install, cache refresh
-  core.py        operations; plain-dict results for CLI and GUI
-  maintenance.py clean (data→trash), verify, trash list/restore/empty, scan
-  updates.py     GitHub-release update detection (check-update/update)
-  cli.py         argparse front end, --json everywhere
-  gui/app.py     GTK4/libadwaita front end (thin layer over core)
-tests/           pytest suite, sandboxed XDG paths
-```
-
-## License
-
-MIT — see [LICENSE](LICENSE).
-
-## Changelog
-
-See [CHANGELOG.md](CHANGELOG.md).
+Issues and reproducible failure reports are welcome. See [CHANGELOG.md](CHANGELOG.md)
+for release changes. Licensed under [MIT](LICENSE).

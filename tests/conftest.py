@@ -24,6 +24,9 @@ def sandbox(tmp_path, monkeypatch):
     home = tmp_path / "home"
     (home / ".local" / "share").mkdir(parents=True)
     (home / ".config").mkdir(parents=True)
+    lock = home / ".local/share/appimagectl/mutation.lock"
+    lock.parent.mkdir()
+    lock.touch()  # writer coordination is infrastructure, not a managed app file
     store = home / "Applications"
     store.mkdir()
 
@@ -31,13 +34,14 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_DATA_HOME", str(home / ".local" / "share"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
     monkeypatch.setenv("XDG_CACHE_HOME", str(home / ".cache"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(home / ".local/state"))
     monkeypatch.setenv("APPIMAGECTL_STORE", str(store))
 
     import importlib
 
-    from appimagectl import cli, core, desktop, manifest, paths
+    from appimagectl import cli, core, desktop, fileops, maintenance, manifest, paths, updates
 
-    for mod in (paths, manifest, desktop, core, cli):
+    for mod in (paths, fileops, manifest, desktop, core, maintenance, updates, cli):
         importlib.reload(mod)
 
     # GLib caches the user data dir at first Gio call per process; with each

@@ -101,7 +101,6 @@ def test_inspect_reads_internal_target_of_desktop_symlink(fake_appimage, monkeyp
         return False
 
     monkeypatch.setattr(appimage, "_extract", extract)
-    monkeypatch.setattr(appimage, "_run_appimage_flag", lambda *_args, **_kwargs: None)
 
     result = appimage.inspect(fake_appimage, compute_sha=False)
 
@@ -122,7 +121,6 @@ def test_inspect_ignores_desktop_symlink_escaping_appdir(fake_appimage, monkeypa
         return True
 
     monkeypatch.setattr(appimage, "_extract", extract)
-    monkeypatch.setattr(appimage, "_run_appimage_flag", lambda *_args, **_kwargs: None)
 
     result = appimage.inspect(fake_appimage, compute_sha=False)
 
@@ -139,7 +137,6 @@ def test_inspect_skips_dangling_desktop_symlink(fake_appimage, monkeypatch):
         return True
 
     monkeypatch.setattr(appimage, "_extract", extract)
-    monkeypatch.setattr(appimage, "_run_appimage_flag", lambda *_args, **_kwargs: None)
 
     result = appimage.inspect(fake_appimage, compute_sha=False)
 

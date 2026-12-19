@@ -12,6 +12,7 @@ files and would otherwise freeze the frame.
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 import gi
@@ -29,11 +30,12 @@ from ..core import (  # noqa: E402
     op_inspect,
     op_install,
     op_list,
+    op_replace,
     op_run,
     op_uninstall,
 )
 from ..maintenance import op_clean, op_trash_list, op_verify  # noqa: E402
-from ..updates import op_check_update  # noqa: E402
+from ..updates import op_update  # noqa: E402
 
 APP_ID = "io.github.appimagectl.appimagectl"
 
@@ -41,7 +43,7 @@ APP_ID = "io.github.appimagectl.appimagectl"
 def _row(group: Adw.PreferencesGroup, title: str, value: str | None) -> None:
     """One label/value line. Values are selectable because the whole point is
     copying a hash or a path out of here."""
-    row = Adw.ActionRow(title=title, subtitle=value or "-")
+    row = Adw.ActionRow(title=title, subtitle=value or "—", use_markup=False)
     row.set_subtitle_selectable(True)
     row.add_css_class("property")
     group.add(row)
@@ -73,8 +75,13 @@ class DetailPane(Gtk.Box):
             self.content.remove(child)
 
     def show_placeholder(self, text: str = "Select an app") -> None:
+        self.app_entry = None
         self._clear()
-        status = Adw.StatusPage(title=text, icon_name="application-x-executable-symbolic")
+        status = Adw.StatusPage(
+            title=text,
+            icon_name="application-x-executable-symbolic",
+            description="Use Install to integrate a downloaded AppImage.",
+        )
         status.set_vexpand(True)
         self.content.append(status)
 
@@ -82,19 +89,17 @@ class DetailPane(Gtk.Box):
         """Render a row from `op_list`."""
         self.app_entry = entry
         self._clear()
+        self.scroller.get_vadjustment().set_value(0)
 
         header = Adw.PreferencesGroup(title=entry["name"], description=entry["app_id"])
         _row(header, "Version", entry.get("version"))
         _row(header, "Binary", entry["binary"])
-        _row(header, "Desktop entry", entry["desktop_file"])
-        _row(header, "Installed", entry.get("installed_at"))
         self.content.append(header)
 
-        state = Adw.PreferencesGroup(title="State")
-        healthy = entry.get("healthy")
-        _row(state, "Files on disk", "all present" if healthy else "MISSING FILES")
-        if entry.get("missing_files"):
-            _row(state, "Missing", "\n".join(entry["missing_files"]))
+        state = Adw.PreferencesGroup(title="Integration")
+        missing = entry["missing_files"]
+        files_status = "\n".join(missing) if missing else "All recorded files present"
+        _row(state, "Files on disk", files_status)
         managed = entry.get("desktop_managed")
         _row(
             state,
@@ -107,19 +112,35 @@ class DetailPane(Gtk.Box):
             "Visible to shell",
             "yes" if reg else ("unknown" if reg is None else "no"),
         )
-        _row(state, "Icon sizes installed", str(entry.get("icon_count", 0)))
+        if managed and not entry.get("launcher_matches", True):
+            _row(state, "Launcher provenance", "Does not match the recorded installation")
+        source = entry.get("update_source") or {}
+        feed = (
+            f"{source['owner']}/{source['repo']}"
+            if source.get("provider") == "github" and "owner" in source and "repo" in source
+            else None
+        )
         _row(
             state,
-            "Self-update metadata",
-            "present" if entry.get("updatable") else "absent (Electron-built AppImages omit it)",
+            "Update source",
+            feed
+            or entry.get("update_information")
+            or "Not recorded · a trusted local file can be used",
         )
         self.content.append(state)
 
         actions = Adw.PreferencesGroup(title="Actions")
+        upd = Adw.ActionRow(title="Update", subtitle="Preview a release or reconcile a local file")
+        for label, callback in (("From file…", self._on_replace), ("Check", self._on_check_update)):
+            button = Gtk.Button(label=label, valign=Gtk.Align.CENTER)
+            button.connect("clicked", callback)
+            upd.add_suffix(button)
+        actions.add(upd)
 
         launch = Adw.ActionRow(title="Launch", subtitle="Start the app detached")
         btn_launch = Gtk.Button(label="Launch", valign=Gtk.Align.CENTER)
         btn_launch.connect("clicked", self._on_launch)
+        btn_launch.set_sensitive(bool(entry.get("healthy")))
         launch.add_suffix(btn_launch)
         actions.add(launch)
 
@@ -131,15 +152,6 @@ class DetailPane(Gtk.Box):
         btn_verify.connect("clicked", self._on_verify)
         verify.add_suffix(btn_verify)
         actions.add(verify)
-
-        upd = Adw.ActionRow(
-            title="Check update",
-            subtitle="Query the embedded update source (GitHub releases)",
-        )
-        btn_upd = Gtk.Button(label="Check", valign=Gtk.Align.CENTER)
-        btn_upd.connect("clicked", self._on_check_update)
-        upd.add_suffix(btn_upd)
-        actions.add(upd)
 
         clean = Adw.ActionRow(
             title="Clean user data",
@@ -168,111 +180,169 @@ class DetailPane(Gtk.Box):
         btn_rm = Gtk.Button(label="Uninstall", valign=Gtk.Align.CENTER)
         btn_rm.add_css_class("destructive-action")
         btn_rm.connect("clicked", self._on_uninstall)
-        try:
-            op_uninstall(entry["app_id"], dry_run=True)
-        except OperationError as exc:
-            btn_rm.set_sensitive(False)
-            btn_rm.set_tooltip_text(str(exc))
+        btn_rm.set_sensitive(bool(managed) or not Path(entry["desktop_file"]).exists())
         rm.add_suffix(btn_rm)
         actions.add(rm)
 
         self.content.append(actions)
+        evidence = Adw.PreferencesGroup(title="Provenance")
+        _row(evidence, "Desktop entry", entry["desktop_file"])
+        _row(evidence, "Recorded SHA-256", entry.get("sha256"))
+        _row(evidence, "Integrated at", entry.get("installed_at"))
+        self.content.append(evidence)
 
     def _on_launch(self, _btn: Gtk.Button) -> None:
         assert self.app_entry
-        try:
-            res = op_run(self.app_entry["app_id"])
-            self.window.toast(f"Launched {res['app_id']} (pid {res['pid']})")
-        except OperationError as exc:
-            self.window.toast(str(exc))
+        aid = self.app_entry["app_id"]
+        self.window.run_work(
+            f"Launching {aid}",
+            lambda: op_run(aid),
+            lambda res: self.window.toast(f"Launched {aid} (PID {res['pid']})"),
+        )
 
     def _on_verify(self, _btn: Gtk.Button) -> None:
         assert self.app_entry
-        app_id = self.app_entry["app_id"]
-        self.window.begin_operation(f"Verifying {app_id}")
+        aid = self.app_entry["app_id"]
 
-        def work() -> None:
-            try:
-                res = op_verify(app_id)
-                bad = [c["check"] for c in res["checks"] if not c["ok"]]
-                msg = f"{app_id}: verify OK" if res["ok"] else (
-                    f"{app_id}: BROKEN - {', '.join(bad)}"
-                )
-            except OperationError as exc:
-                msg = str(exc)
-            GLib.idle_add(self.window.finish_operation, msg)
+        def show(result: dict) -> None:
+            failed = [c["check"] for c in result["checks"] if c["ok"] is False]
+            unknown = [c["check"] for c in result["checks"] if c["ok"] is None]
+            text = f"{aid}: " + (", ".join(failed) if failed else "integrity checks passed")
+            if unknown:
+                text += f" · unknown: {', '.join(unknown)}"
+            self.window.toast(text)
 
-        threading.Thread(target=work, daemon=True).start()
+        self.window.run_work(f"Verifying {aid}", lambda: op_verify(aid), show)
 
     def _on_check_update(self, _btn: Gtk.Button) -> None:
         assert self.app_entry
-        app_id = self.app_entry["app_id"]
-        self.window.begin_operation(f"Checking updates for {app_id}")
+        aid = self.app_entry["app_id"]
 
-        def work() -> None:
-            try:
-                res = op_check_update(app_id)
-                if not res.get("updatable"):
-                    msg = f"{app_id}: not updatable ({res['reason'][:60]}...)"
-                elif not res.get("found"):
-                    msg = f"{app_id}: no matching release asset"
-                elif res.get("available"):
-                    msg = (
-                        f"{app_id}: update available "
-                        f"{res['current_version']} -> {res['latest_version']} "
-                        f"({res['asset_name']})"
-                    )
-                else:
-                    msg = f"{app_id}: up to date ({res['latest_version']})"
-            except OperationError as exc:
-                msg = str(exc)
-            GLib.idle_add(self.window.finish_operation, msg)
+        def show(preview):
+            if preview.get("dry_run"):
+                self._show_update_plan(aid, preview, source=None)
+            else:
+                reason = preview.get("reason") or (
+                    "No newer release" if preview.get("comparable") else "Cannot compare versions"
+                )
+                self.window.toast(f"{aid}: {reason}")
 
-        threading.Thread(target=work, daemon=True).start()
+        self.window.run_work(
+            f"Checking releases for {aid}", lambda: op_update(aid, dry_run=True), show
+        )
+
+    def _on_replace(self, _btn: Gtk.Button) -> None:
+        self.window.choose_appimage("Choose a replacement AppImage", self._on_replace_with_path)
+
+    def _on_replace_with_path(self, path: Path) -> None:
+        assert self.app_entry
+        aid = self.app_entry["app_id"]
+        self.window.run_work(
+            f"Inspecting replacement for {aid}",
+            lambda: op_replace(aid, path, dry_run=True),
+            lambda preview: self._show_update_plan(aid, preview, source=path),
+        )
+
+    def _show_update_plan(self, aid: str, preview: dict, *, source: Path | None) -> None:
+        plan = preview["plan"]
+        if source is None:
+            versions = f"{preview['current_version']} → {preview['latest_version']}"
+            changes = [
+                f"Release: {preview['asset_name']} ({preview['asset_size_human']})",
+                f"Install at: {plan['replace']}",
+                "Verify against GitHub asset SHA-256.",
+            ]
+        else:
+            versions = f"{plan['from_version'] or 'unknown'} → {plan['to_version'] or 'unknown'}"
+            changes = [
+                f"File: {source.name}",
+                f"Install at: {plan['copy']['to']}",
+                "Only continue if you trust this file’s publisher.",
+                f"SHA-256: {preview['app']['sha256']}",
+            ]
+        if plan["trash_old"]:
+            changes.append(f"Previous binary → {plan['trash_old']}")
+        else:
+            changes.append("No previous binary will be moved.")
+        changes.extend([f"Launcher: {plan['desktop_file']}", f"Manifest: {plan['manifest']}"])
+        changes.extend(f"Icon: {path}" for path in plan["icons"])
+        changes.extend(f"Remove old icon: {path}" for path in plan.get("remove_icons", []))
+        dialog = Adw.MessageDialog(
+            transient_for=self.window,
+            modal=True,
+            default_width=510,
+            heading=f"Update {aid}?",
+            body="\n".join([versions, *changes]),
+        )
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("update", "Update")
+        dialog.set_response_appearance("update", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+
+        def update(message, response):
+            message.destroy()
+            if response != "update":
+                return
+
+            def apply():
+                if source is None:
+                    return op_update(aid, approval=preview)
+                return op_replace(
+                    aid,
+                    source,
+                    expected_sha=preview["app"]["sha256"],
+                    expected_plan=plan,
+                    prior_sha256=preview["prior_sha256"],
+                )
+
+            def done(res):
+                version = res["to_version"] or "the selected file"
+                self.window.finish_operation(f"{aid} updated to {version}")
+
+            self.window.run_work(f"Updating {aid}", apply, done)
+
+        dialog.connect("response", update)
+        dialog.present()
 
     def _on_clean(self, _btn: Gtk.Button) -> None:
         assert self.app_entry
-        entry = self.app_entry
-        app_id = entry["app_id"]
-        try:
-            plan = op_clean(app_id)  # no --yes: dry plan
-        except OperationError as exc:
-            self.window.toast(str(exc))
-            return
-        if not plan["plan"]:
-            self.window.toast(f"No user data for {app_id}")
-            return
-        body_lines = [f"Will move to trash ({plan['found']} location(s)):"]
-        body_lines += [
-            f"  {e['kind']:<6} {e['path']}  ({e['size_human']})" for e in plan["plan"]
-        ]
-        dialog = Adw.MessageDialog(
-            transient_for=self.window,
-            heading=f"Clean data for {entry['name']}?",
-            body="\n".join(body_lines) + "\n\nData is moved to the appimagectl trash, not deleted.",
-        )
-        dialog.add_response("cancel", "Cancel")
-        dialog.add_response("clean", "Clean")
-        dialog.set_response_appearance("clean", Adw.ResponseAppearance.DESTRUCTIVE)
-        dialog.set_default_response("cancel")
-        dialog.connect("response", self._on_clean_response, app_id)
-        dialog.present()
+        aid, name = self.app_entry["app_id"], self.app_entry["name"]
 
-    def _on_clean_response(self, dialog: Adw.MessageDialog, response: str, app_id: str) -> None:
-        dialog.close()
-        if response != "clean":
-            return
+        def show(preview):
+            if not preview["plan"]:
+                self.window.toast(f"No user data for {aid}")
+                return
+            lines = [f"{e['path']} → {e['to']}" for e in preview["plan"]]
+            if preview["running_pids"]:
+                lines.append("The app may still be running. Close it before proceeding.")
+            dialog = Adw.MessageDialog(
+                transient_for=self.window,
+                modal=True,
+                heading=f"Clean data for {name}?",
+                body="\n".join(lines),
+            )
+            dialog.add_response("cancel", "Cancel")
+            dialog.add_response("clean", "Move to trash")
+            dialog.set_response_appearance("clean", Adw.ResponseAppearance.DESTRUCTIVE)
+            dialog.set_default_response("cancel")
+            dialog.set_close_response("cancel")
 
-        def work() -> None:
-            try:
-                res = op_clean(app_id, yes=True)
-                msg = f"Cleaned {app_id}: {len(res['moved_to_trash'])} location(s) -> trash"
-            except OperationError as exc:
-                msg = str(exc)
-            GLib.idle_add(self.window.finish_operation, msg)
+            def confirm(message, response):
+                message.destroy()
+                if response == "clean":
+                    self.window.run_work(
+                        f"Cleaning {aid}",
+                        lambda: op_clean(aid, yes=True, expected_plan=preview["plan"]),
+                        lambda res: self.window.finish_operation(
+                            f"Moved {len(res['moved_to_trash'])} location(s) to trash"
+                        ),
+                    )
 
-        self.window.begin_operation(f"Cleaning {app_id}")
-        threading.Thread(target=work, daemon=True).start()
+            dialog.connect("response", confirm)
+            dialog.present()
+
+        self.window.run_work(f"Finding data for {aid}", lambda: op_clean(aid), show)
 
     def _on_repair(self, _btn: Gtk.Button) -> None:
         assert self.app_entry
@@ -315,7 +385,11 @@ class DetailPane(Gtk.Box):
         return False
 
     def _on_repair_response(
-        self, dialog: Adw.MessageDialog, response: str, app_id: str, binary: str,
+        self,
+        dialog: Adw.MessageDialog,
+        response: str,
+        app_id: str,
+        binary: str,
     ) -> None:
         dialog.close()
         if response != "repair":
@@ -334,53 +408,44 @@ class DetailPane(Gtk.Box):
 
     def _on_uninstall(self, _btn: Gtk.Button) -> None:
         assert self.app_entry
-        entry = self.app_entry
-        app_id = entry["app_id"]
-        try:
-            plan = op_uninstall(app_id, dry_run=True)
-        except OperationError as exc:
-            _btn.set_sensitive(False)
-            _btn.set_tooltip_text(str(exc))
-            self.window.toast(str(exc))
-            return
+        aid, name = self.app_entry["app_id"], self.app_entry["name"]
 
-        body_lines = ["These files will be deleted:"]
-        body_lines += [f"  {p}" for p in plan["plan"]["delete"]]
-        body_lines.append("")
-        body_lines.append(f"Binary moved to trash:\n  {plan['plan']['trash']['to']}")
+        def show(preview):
+            plan = preview["plan"]
+            lines = ["Remove desktop integration:", *plan["delete"], plan["manifest"]]
+            target = plan["trash"]["to"]
+            lines.append(f"Binary → {target}" if target else "Binary is already absent.")
+            dialog = Adw.MessageDialog(
+                transient_for=self.window,
+                modal=True,
+                heading=f"Uninstall {name}?",
+                body="\n".join(lines),
+            )
+            dialog.add_response("cancel", "Cancel")
+            dialog.add_response("remove", "Uninstall")
+            dialog.set_response_appearance("remove", Adw.ResponseAppearance.DESTRUCTIVE)
+            dialog.set_default_response("cancel")
+            dialog.set_close_response("cancel")
 
-        dialog = Adw.MessageDialog(
-            transient_for=self.window,
-            heading=f"Uninstall {entry['name']}?",
-            body="\n".join(body_lines),
+            def confirm(message, response):
+                message.destroy()
+                if response == "remove":
+                    self.window.run_work(
+                        f"Uninstalling {aid}",
+                        lambda: op_uninstall(aid, expected_plan=plan),
+                        lambda _result: self.window.finish_operation(f"Uninstalled {aid}"),
+                    )
+
+            dialog.connect("response", confirm)
+            dialog.present()
+
+        self.window.run_work(
+            f"Preparing to uninstall {aid}", lambda: op_uninstall(aid, dry_run=True), show
         )
-        dialog.add_response("cancel", "Cancel")
-        dialog.add_response("remove", "Uninstall")
-        dialog.set_response_appearance("remove", Adw.ResponseAppearance.DESTRUCTIVE)
-        dialog.set_default_response("cancel")
-        dialog.connect("response", self._on_uninstall_response, app_id)
-        dialog.present()
-
-    def _on_uninstall_response(self, dialog: Adw.MessageDialog, response: str, app_id: str) -> None:
-        dialog.close()
-        if response != "remove":
-            return
-
-        def work() -> None:
-            try:
-                res = op_uninstall(app_id)
-                msg = f"Removed {app_id}: {len(res['removed'])} file(s)"
-            except OperationError as exc:
-                msg = str(exc)
-            GLib.idle_add(self.window.finish_operation, msg)
-
-        self.window.begin_operation(f"Uninstalling {app_id}")
-        threading.Thread(target=work, daemon=True).start()
 
 
 class InstallDialog(Adw.Window):
-    """Inspect-then-confirm install flow. Nothing is written until Install is
-    pressed, and the dialog shows exactly what will be written."""
+    """Inspect the file, preview the paths, then confirm integration."""
 
     def __init__(self, parent: MainWindow, path: Path) -> None:
         super().__init__(
@@ -388,17 +453,19 @@ class InstallDialog(Adw.Window):
             modal=True,
             title="Install AppImage",
             default_width=620,
-            default_height=560,
+            default_height=760,
         )
         self.parent_window = parent
         self.path = path
         self.info: dict | None = None
+        self.installing = False
+        self.connect("close-request", lambda *_: self.installing)
 
         toolbar = Adw.ToolbarView()
         header = Adw.HeaderBar(show_end_title_buttons=False)
         self.btn_cancel = Gtk.Button(label="Cancel")
         self.btn_cancel.connect("clicked", lambda *_: self.close())
-        self.btn_install = Gtk.Button(label="Install")
+        self.btn_install = Gtk.Button(label="Review install")
         self.btn_install.add_css_class("suggested-action")
         self.btn_install.set_sensitive(False)
         self.btn_install.connect("clicked", self._on_install)
@@ -459,7 +526,8 @@ class InstallDialog(Adw.Window):
         _row(g, "Size", f"{app['size_human']}  (type-{app['appimage_type']} AppImage)")
         _row(g, "SHA-256", app["sha256"])
         _row(g, "Internal version", app["internal_version"])
-        _row(g, "Runtime", app["runtime_version"])
+        if app.get("metadata_note"):
+            _row(g, "Metadata", app["metadata_note"])
         self.body.append(g)
 
         d = Adw.PreferencesGroup(title="Declared by the AppImage")
@@ -468,18 +536,19 @@ class InstallDialog(Adw.Window):
         _row(d, "MIME handlers", ", ".join(app["mime_types"]) or None)
         _row(d, "Window class", app["startup_wm_class"])
         _row(d, "Icons in payload", str(len(app["icon_files_in_payload"])))
+        _row(d, "Update source", "Declared" if app["updatable"] else "None detected")
         self.body.append(d)
 
         opts = Adw.PreferencesGroup(
             title="Install options",
-            description="Exec arguments are written verbatim into the .desktop entry.",
+            description="Optional launch arguments. Quote values that contain spaces.",
         )
         self.args_row = Adw.EntryRow(title="Exec arguments")
-        self.args_row.set_text("--no-sandbox")
+        self.args_row.set_text("")
         opts.add(self.args_row)
         self.move_row = Adw.SwitchRow(
-            title="Delete source after install",
-            subtitle=f"Remove {self.path.name} from its current folder",
+            title="Move source to trash after install",
+            subtitle=f"Keep {self.path.name} recoverable outside its current folder",
         )
         opts.add(self.move_row)
         self.body.append(opts)
@@ -490,34 +559,90 @@ class InstallDialog(Adw.Window):
             self.body.append(warn)
 
         self.btn_install.set_sensitive(True)
+        self._show_duplicate_hint(app)
+
+    def _show_duplicate_hint(self, app: dict) -> None:
+        existing = next((r for r in self.parent_window.rows if r["app_id"] == app["app_id"]), None)
+        if existing:
+            self.btn_install.set_label("Review install")
+            self.btn_install.set_sensitive(False)
+            hint = Adw.PreferencesGroup(title="Already integrated")
+            _row(hint, "Replacement", "Select the installed app, then Update → From file…")
+            self.body.prepend(hint)
 
     def _on_install(self, _btn: Gtk.Button) -> None:
-        args = self.args_row.get_text().strip()
-        move = self.move_row.get_active()
+        args, move = self.args_row.get_text().strip(), self.move_row.get_active()
         self.btn_install.set_sensitive(False)
         self.btn_cancel.set_sensitive(False)
-        self._clear_body()
-        page = Adw.StatusPage(title="Installing", description=self.path.name)
-        page.set_child(Gtk.Spinner(spinning=True, width_request=32, height_request=32))
-        self.body.append(page)
+        self.installing = True
 
-        def work() -> None:
-            try:
-                res = op_install(self.path, extra_args=args, keep_source=not move)
-                msg = (
-                    f"Installed {res['app']['name']}: "
-                    f"{res['installed']['icon_count']} icon size(s), "
-                    f"validator {res['validator']}"
+        def ready(preview):
+            self.installing = False
+            self.btn_cancel.set_sensitive(True)
+            self.btn_install.set_sensitive(True)
+            plan = preview["plan"]
+            lines = [
+                f"Binary: {plan['copy']['to']}",
+                f"Launcher: {plan['desktop_file']}",
+                f"Manifest: {plan['manifest']}",
+            ]
+            lines.extend(f"Icon: {icon}" for icon in plan["icons"])
+            if plan["trash_source"]:
+                lines.append(f"Source → {plan['trash_source']}")
+            dialog = Adw.MessageDialog(
+                transient_for=self, modal=True, heading="Install AppImage?", body="\n".join(lines)
+            )
+            dialog.add_response("cancel", "Cancel")
+            dialog.add_response("install", "Install")
+            dialog.set_default_response("cancel")
+            dialog.set_close_response("cancel")
+            dialog.set_response_appearance("install", Adw.ResponseAppearance.SUGGESTED)
+
+            def response(message, choice):
+                message.destroy()
+                if choice != "install":
+                    return
+                self.installing = True
+                self.btn_install.set_sensitive(False)
+                self.btn_cancel.set_sensitive(False)
+
+                def work():
+                    return op_install(
+                        self.path,
+                        extra_args=args,
+                        keep_source=not move,
+                        expected_sha=preview["app"]["sha256"],
+                        expected_plan=plan,
+                    )
+
+                def done(result):
+                    self.installing = False
+                    self.close()
+                    self.parent_window.finish_operation(f"Installed {result['app']['name']}")
+
+                self.parent_window.run_work(
+                    "Installing AppImage", work, done, on_error=self._install_error
                 )
-            except OperationError as exc:
-                msg = f"Install failed: {exc}"
-            GLib.idle_add(self._finish, msg)
 
-        threading.Thread(target=work, daemon=True).start()
+            dialog.connect("response", response)
+            dialog.present()
 
-    def _finish(self, message: str) -> None:
-        self.close()
-        self.parent_window.finish_operation(message)
+        self.parent_window.run_work(
+            "Preparing install",
+            lambda: op_install(self.path, extra_args=args, keep_source=not move, dry_run=True),
+            ready,
+            on_error=self._install_error,
+        )
+
+    def _install_error(self, error: str) -> None:
+        self.installing = False
+        self.btn_install.set_sensitive(True)
+        self.btn_cancel.set_sensitive(True)
+        dialog = Adw.MessageDialog(
+            transient_for=self, modal=True, heading="Could not install", body=error
+        )
+        dialog.add_response("close", "Close")
+        dialog.show()
 
 
 class MainWindow(Adw.ApplicationWindow):
@@ -534,11 +659,13 @@ class MainWindow(Adw.ApplicationWindow):
 
         split = Adw.NavigationSplitView()
         self.toast_overlay.set_child(split)
+        self.split = split
 
         # ---- sidebar: inventory
         side_toolbar = Adw.ToolbarView()
         side_header = Adw.HeaderBar()
-        btn_add = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="Install an AppImage")
+        btn_add = Gtk.Button(label="Install…", tooltip_text="Install an AppImage")
+        btn_add.add_css_class("suggested-action")
         btn_add.connect("clicked", self._on_add)
         side_header.pack_start(btn_add)
         btn_refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh")
@@ -553,6 +680,8 @@ class MainWindow(Adw.ApplicationWindow):
         side_header.pack_end(btn_menu)
         side_toolbar.add_top_bar(side_header)
 
+        self.busy = False
+        self.connect("close-request", self._on_close_request)
         self.listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
         self.listbox.add_css_class("navigation-sidebar")
         self.listbox.connect("row-selected", self._on_row_selected)
@@ -586,6 +715,7 @@ class MainWindow(Adw.ApplicationWindow):
             self.add_action(action)
 
         self.rows: list[dict] = []
+        self.inventory = {"unmanaged_in_store": [], "invalid_manifests": []}
         self.reload()
 
     # ---- helpers
@@ -593,24 +723,67 @@ class MainWindow(Adw.ApplicationWindow):
     def toast(self, message: str) -> None:
         self.toast_overlay.add_toast(Adw.Toast(title=message, timeout=4))
 
+    def _on_close_request(self, *_args) -> bool:
+        if self.busy:
+            self.toast("Wait for the current operation to finish.")
+        return self.busy
+
     def begin_operation(self, label: str) -> None:
+        self.busy = True
+        self.split.set_sensitive(False)
         self.status_label.set_label(label)
 
+    def _end_operation(self) -> None:
+        self.busy = False
+        self.split.set_sensitive(True)
+        self.update_status()
+
     def finish_operation(self, message: str) -> bool:
-        self.status_label.set_label("")
-        self.toast(message)
+        self._end_operation()
         self.reload()
-        return False  # so it can be used directly with GLib.idle_add
+        self.toast(message)
+        return False
+
+    def run_work(
+        self, label: str, work: Callable, on_success: Callable, *, on_error: Callable | None = None
+    ) -> None:
+        if self.busy:
+            return
+        self.begin_operation(label)
+
+        def complete(value, error):
+            self._end_operation()
+            if error is not None:
+                (on_error or self.toast)(error)
+            else:
+                on_success(value)
+            return GLib.SOURCE_REMOVE
+
+        def run():
+            try:
+                output = work()
+            except (OperationError, OSError) as exc:
+                GLib.idle_add(complete, None, str(exc))
+            else:
+                GLib.idle_add(complete, output, None)
+
+        threading.Thread(target=run, daemon=True).start()
 
     def reload(self) -> None:
+        active = self.detail.app_entry["app_id"] if self.detail.app_entry else None
+        try:
+            self.inventory = op_list(check=True)
+        except OSError as exc:
+            self.toast(f"Could not load inventory: {exc}")
+            return
         while child := self.listbox.get_first_child():
             self.listbox.remove(child)
-
-        data = op_list(check=True)
-        self.rows = data["apps"]
+        self.rows = self.inventory["apps"]
 
         for entry in self.rows:
-            row = Adw.ActionRow(title=entry["name"], subtitle=entry["app_id"])
+            row = Adw.ActionRow(title=entry["name"], subtitle=entry["app_id"], use_markup=False)
+            row.set_title_lines(1)
+            row.set_subtitle_lines(1)
             if not entry.get("healthy", True):
                 badge = Gtk.Label(label="damaged")
                 badge.add_css_class("error")
@@ -623,18 +796,22 @@ class MainWindow(Adw.ApplicationWindow):
                 row.add_suffix(badge)
             self.listbox.append(row)
 
-        unmanaged = data["unmanaged_in_store"]
-        parts = [f"{data['count']} managed"]
-        if unmanaged:
-            parts.append(f"{len(unmanaged)} unmanaged in store")
-        self.status_label.set_label(" · ".join(parts))
-
+        self.update_status()
         if self.rows:
-            first = self.listbox.get_row_at_index(0)
-            if first:
-                self.listbox.select_row(first)
+            index = next((i for i, entry in enumerate(self.rows) if entry["app_id"] == active), 0)
+            self.listbox.select_row(self.listbox.get_row_at_index(index))
         else:
             self.detail.show_placeholder("No AppImages installed")
+
+    def update_status(self) -> None:
+        parts = [f"{len(self.rows)} managed"]
+        unmanaged = self.inventory["unmanaged_in_store"]
+        invalid = self.inventory["invalid_manifests"]
+        if unmanaged:
+            parts.append(f"{len(unmanaged)} unmanaged")
+        if invalid:
+            parts.append(f"{len(invalid)} invalid manifest(s)")
+        self.status_label.set_label(" · ".join(parts))
 
     # ---- callbacks
 
@@ -646,28 +823,37 @@ class MainWindow(Adw.ApplicationWindow):
             self.detail.show_app(self.rows[idx])
 
     def _on_add(self, _btn: Gtk.Button) -> None:
-        dialog = Gtk.FileDialog(title="Choose an AppImage")
+        self.choose_appimage(
+            "Install an AppImage", lambda path: InstallDialog(self, path).present()
+        )
+
+    def choose_appimage(self, title: str, on_choice: Callable[[Path], None]) -> None:
+        dialog = Gtk.FileChooserNative(
+            title=title,
+            transient_for=self,
+            modal=True,
+            action=Gtk.FileChooserAction.OPEN,
+            accept_label="Open",
+        )
         filt = Gtk.FileFilter()
-        filt.set_name("AppImage")
-        filt.add_pattern("*.AppImage")
-        filt.add_pattern("*.appimage")
-        filters = Gio.ListStore.new(Gtk.FileFilter)
-        filters.append(filt)
-        dialog.set_filters(filters)
-        dialog.set_default_filter(filt)
+        filt.set_name("AppImages")
+        filt.add_suffix("AppImage")
+        dialog.add_filter(filt)
         downloads = Path.home() / "Downloads"
         if downloads.is_dir():
-            dialog.set_initial_folder(Gio.File.new_for_path(str(downloads)))
-        dialog.open(self, None, self._on_file_chosen)
+            dialog.set_current_folder(Gio.File.new_for_path(str(downloads)))
 
-    def _on_file_chosen(self, dialog: Gtk.FileDialog, result) -> None:
-        try:
-            gfile = dialog.open_finish(result)
-        except GLib.Error:
-            return  # user cancelled
-        if gfile is None:
-            return
-        InstallDialog(self, Path(gfile.get_path())).present()
+        def response(chooser, result):
+            file = chooser.get_file() if result == Gtk.ResponseType.ACCEPT else None
+            path = file.get_path() if file is not None else None
+            chooser.destroy()
+            if path:
+                on_choice(Path(path))
+            elif file is not None:
+                self.toast("Choose a local AppImage file.")
+
+        dialog.connect("response", response)
+        dialog.show()
 
     def _on_doctor(self, *_args) -> None:
         report = op_doctor()
@@ -698,9 +884,9 @@ class MainWindow(Adw.ApplicationWindow):
     def _on_trash(self, *_args) -> None:
         listing = op_trash_list()
         lines = [f"Binaries ({listing['binaries_total']}):"]
-        lines += [
-            f"  {b['name']}  ({b['size_human']})" for b in listing["binaries"]
-        ] or ["  (none)"]
+        lines += [f"  {b['name']}  ({b['size_human']})" for b in listing["binaries"]] or [
+            "  (none)"
+        ]
         lines.append(f"\nCleaned data ({listing['data_total']}):")
         lines += [
             f"  {d['app_id']}  {d['path']}  ({d['size_human']})" for d in listing["data_dirs"]
@@ -723,8 +909,7 @@ class MainWindow(Adw.ApplicationWindow):
             version=__version__,
             developer_name="appimagectl contributors",
             comments=(
-                "Installs, inspects and removes AppImages. Only launchers it "
-                "created are ever deleted."
+                "Inspect, integrate and repair AppImages without losing track of their files."
             ),
             license_type=Gtk.License.MIT_X11,
         )
@@ -737,12 +922,15 @@ class AppImageCtlApp(Adw.Application):
         self.connect("open", self._on_open)
 
     def do_activate(self) -> None:  # noqa: N802 - GObject naming
-        win = self.props.active_window or MainWindow(self)
+        win = next((w for w in self.get_windows() if isinstance(w, MainWindow)), None)
+        win = win or MainWindow(self)
         win.present()
 
     def _on_open(self, _app, files, _n_files, _hint) -> None:
         self.do_activate()
-        win = self.props.active_window
+        win = next((w for w in self.get_windows() if isinstance(w, MainWindow)), None)
+        if win is None or win.busy:
+            return
         for gfile in files:
             path = gfile.get_path()
             if path and path.lower().endswith(".appimage"):
