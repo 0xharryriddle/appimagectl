@@ -1,5 +1,6 @@
 """A publisher can replace the file without updating the desktop integration."""
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -74,6 +75,62 @@ def test_replace_keeps_old_binary_and_existing_trash(sandbox, managed_versions):
     assert Path(result["old_binary_trashed"]).read_bytes() == original
     assert not old.exists()
     assert Path(result["binary"]).read_bytes() == source.read_bytes()
+
+
+def test_replace_reconciles_stale_manifest_with_same_rebuilt_file(
+    sandbox, fake_appimage, tmp_path
+):
+    from appimagectl import maintenance
+
+    core, manifests = sandbox["core"], sandbox["manifest"]
+    installed = core.op_install(fake_appimage)
+    aid = installed["app_id"]
+    binary = Path(installed["installed"]["binary"])
+    rebuilt = binary.read_bytes() + b"rebuilt"
+    binary.write_bytes(rebuilt)
+    stale = manifests.Manifest.load(aid)
+    stale.update_information = "0xharryriddlelatest"
+    stale.save()
+    source = tmp_path / binary.name
+    source.write_bytes(rebuilt)
+
+    preview = core.op_replace(aid, source, dry_run=True)
+    assert preview["plan"]["reuse_in_place"] is True
+    assert preview["plan"]["trash_old"] is None
+    result = core.op_replace(aid, source, expected_plan=preview["plan"])
+
+    assert result["old_binary_trashed"] is None
+    assert binary.read_bytes() == rebuilt
+    updated = manifests.Manifest.load(aid)
+    assert updated.sha256 == hashlib.sha256(rebuilt).hexdigest()
+    assert updated.update_information is None
+    assert maintenance.op_verify(aid)["ok"] is True
+
+
+def test_replace_moves_changed_old_binary_using_its_actual_digest(
+    sandbox, fake_appimage, tmp_path
+):
+    from appimagectl import maintenance
+
+    core = sandbox["core"]
+    installed = core.op_install(fake_appimage)
+    aid = installed["app_id"]
+    binary = Path(installed["installed"]["binary"])
+    changed = binary.read_bytes() + b"partial"
+    binary.write_bytes(changed)
+    fixed = binary.read_bytes() + b"fixed"
+    source = tmp_path / binary.name
+    source.write_bytes(fixed)
+
+    preview = core.op_replace(aid, source, dry_run=True)
+    assert preview["plan"]["reuse_in_place"] is False
+    assert preview["plan"]["trash_old"] is not None
+    result = core.op_replace(aid, source, expected_plan=preview["plan"])
+
+    assert Path(result["old_binary_trashed"]).read_bytes() == changed
+    assert binary.read_bytes() == fixed
+    assert sandbox["manifest"].Manifest.load(aid).sha256 == hashlib.sha256(fixed).hexdigest()
+    assert maintenance.op_verify(aid)["ok"] is True
 
 
 def test_replace_rolls_back_on_manifest_io_error(sandbox, managed_versions, monkeypatch):

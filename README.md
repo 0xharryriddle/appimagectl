@@ -39,7 +39,7 @@ python3 -m venv --system-site-packages .venv
 .venv/bin/appimagectl --version
 ```
 
-For the 0.3.0 release, the version command returns `appimagectl 0.3.0`.
+For the 0.3.1 release, the version command returns `appimagectl 0.3.1`.
 See [installation and troubleshooting](docs/usage.md) for dependency details,
 wheel installation, and compatibility with older manifests. A Python-only
 installation can use the CLI without the GTK packages. Install AppImages from

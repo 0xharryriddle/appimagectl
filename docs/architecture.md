@@ -29,8 +29,9 @@ the applicable plan or inputs at confirmation.
    architecture. Do not run the incoming file. Derive icon destinations
    and validate the generated launcher in a private temporary directory.
 2. Stage the binary next to its final location and compare SHA-256 with the
-   inspected source. An explicit in-place replacement can reuse the source
-   after verification instead of copying onto itself.
+   inspected source. Explicit replacement can reuse the source or an existing
+   target whose bytes already match after verification; a changed old file is
+   retained in trash using its actual digest.
 3. Under the process writer lock, save the old manifest/launcher/icon state
    needed for ordinary-exception rollback. Move the recorded prior binary
    to a non-colliding trash destination. Publish verified bytes without

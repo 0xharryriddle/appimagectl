@@ -25,7 +25,7 @@ def test_cli_reports_project_release_version(sandbox, capsys):
         cli.main(["--version"])
 
     assert exc_info.value.code == 0
-    assert capsys.readouterr().out.strip() == "appimagectl 0.3.0"
+    assert capsys.readouterr().out.strip() == "appimagectl 0.3.1"
 
 
 def test_human_size_units(sandbox):

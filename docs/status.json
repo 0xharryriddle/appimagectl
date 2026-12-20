@@ -1,9 +1,12 @@
 {
-  "version": "0.3.0",
-  "scope": "local verification snapshot for 0.3.0",
+  "version": "0.3.1",
+  "scope": "local verification snapshot for 0.3.1",
   "verification": {
-    "pytest_passed": 166,
-    "local_python": ["3.11.14", "3.14.4"],
+    "pytest_passed": 168,
+    "local_python": [
+      "3.11.14",
+      "3.14.4"
+    ],
     "isolated_cli_lifecycle": "passed",
     "github_update_canary": {
       "app": "LearnHarness",
@@ -21,13 +24,36 @@
       "ocr_personal_path_check": "passed",
       "independent_visual_review": "not performed"
     },
-    "github_workflow": "tracked separately by the Verify and build run for the release tag"
+    "github_workflow": "tracked separately by the Verify and build run for the release tag",
+    "local_reconciliation": {
+      "app": "VietCut",
+      "version": "1.0.0",
+      "stale_manifest_sha256": "9311707ac0c972615b0b9fca49407e18d9575afe515f87b901776beb5cde464e",
+      "installed_sha256": "45b874e521c827cfd27d13677b468fb6c73884c68bfe9e799d4d48f751c937ae",
+      "binary_reused_in_place": true,
+      "checks_passed": 5
+    }
   },
   "remaining_work": [
-    {"id": "durable-recovery", "status": "planned"},
-    {"id": "external-change-discovery", "status": "planned"},
-    {"id": "linux-distribution", "status": "planned"},
-    {"id": "additional-update-sources", "status": "planned"},
-    {"id": "broader-desktop-compatibility", "status": "planned"}
+    {
+      "id": "durable-recovery",
+      "status": "planned"
+    },
+    {
+      "id": "external-change-discovery",
+      "status": "planned"
+    },
+    {
+      "id": "linux-distribution",
+      "status": "planned"
+    },
+    {
+      "id": "additional-update-sources",
+      "status": "planned"
+    },
+    {
+      "id": "broader-desktop-compatibility",
+      "status": "planned"
+    }
   ]
 }

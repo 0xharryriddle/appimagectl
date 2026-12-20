@@ -250,6 +250,7 @@ def _integration(
     source_path: str | None = None,
     preserve_icons: bool = False,
     expected_plan: dict | None = None,
+    reconcile_previous: bool = False,
 ) -> dict:
     """Stage, validate, then commit an install or replacement through one path.
 
@@ -278,6 +279,7 @@ def _integration(
     replaces_old = target_resolved == old_resolved
     new_source = source_from_metadata(info.update_information, info.update_source)
     old_source = None
+    old_move_sha = previous.sha256 if previous else ""
     if previous:
         previous_paths = _owned_paths(previous)
         old_source = source_from_manifest(previous)
@@ -285,7 +287,10 @@ def _integration(
         if old is not None:
             _check_binary_owner(old, aid)
         if old_exists and old_resolved != src:
-            _owned_binary(previous)
+            if reconcile_previous:
+                old_move_sha = sha256_file(old)
+            else:
+                _owned_binary(previous)
     else:
         previous_paths = []
         if launcher_exists:
@@ -308,7 +313,7 @@ def _integration(
         raise OperationError("AppImage ELF architecture does not match this machine")
 
     trash = (
-        _replacement_trash(old, target, previous.sha256, sha, source=src)
+        _replacement_trash(old, target, old_move_sha, sha, source=src)
         if previous and old is not None
         else None
     )
@@ -396,8 +401,8 @@ def _integration(
                 for icon in set(icon_map) | set(stale_icons):
                     rollback.snapshot(icon)
                 if trash is not None and old is not None and previous is not None:
-                    move_binary(old, trash, previous.sha256)
-                    rollback.remember(move_binary, trash, old, previous.sha256)
+                    move_binary(old, trash, old_move_sha)
+                    rollback.remember(move_binary, trash, old, old_move_sha)
                 if not reuse:
                     os.link(staged, target)
                     rollback.remember(target.unlink)
@@ -510,6 +515,7 @@ def op_replace(
         dry_run=dry_run,
         expected_sha=expected_sha,
         expected_plan=expected_plan,
+        reconcile_previous=True,
     )
 
 

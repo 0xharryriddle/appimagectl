@@ -10,7 +10,8 @@ than duplicating an app store or another Linux package manager.
 Implemented in this release (see [local verification snapshot](status.json)):
 
 - Local replacement with explicit preview; managed launcher and manifest reconciliation,
-  including same-path recovery through a symlinked store.
+  including same-path recovery through a symlinked store. The 0.3.1 patch lets a
+  separate replacement file reconcile a stale manifest hash and reuses matching bytes.
 - GitHub releases from `.upd_info` and Electron GitHub metadata, with a size/digest
   gate and separate checks for the asset location and application identity.
 - Passive metadata extraction, safer file ownership and rollback on ordinary errors.
@@ -41,4 +42,4 @@ and support requests before investing in additional features. GitHub stars
 are a discovery signal, not a count of active users.
 
 No automatic update service, ecosystem-wide package catalog, flatpak build or
-crash-proof transaction guarantee is part of the 0.3.0 delivery.
+crash-proof transaction guarantee is part of the 0.3.x delivery.

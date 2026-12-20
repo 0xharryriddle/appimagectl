@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.3.1] - 2026-12-20
+
+### Fixed
+
+- `update APP_ID --from-file PATH` can reconcile an installation whose manifest
+  hash is stale even when the replacement comes from another path. If the
+  installed target already matches the replacement bytes, it is verified and
+  reused in place; otherwise the old file is moved to trash using its actual
+  digest. This fixes the documented recovery path for rebuilt AppImages whose
+  launcher was updated but whose manifest was not.
+
 All notable changes to appimagectl are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
